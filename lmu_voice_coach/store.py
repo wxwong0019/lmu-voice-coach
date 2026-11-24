@@ -1,0 +1,180 @@
+"""Best laps and session notes on local disk. No network."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from .models import Settings
+from .trace import BIN_M, LapTrace
+
+
+def default_data_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "LMUVoiceCoach"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "LMUVoiceCoach"
+
+
+class Store:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = Path(root) if root is not None else default_data_dir()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.best_path = self.root / "best_laps.json"
+        self.settings_path = self.root / "settings.json"
+        self.sessions = self.root / "sessions"
+        self.sessions.mkdir(parents=True, exist_ok=True)
+        self._best = self._read_json(self.best_path)
+
+    def key(self, track: str, car: str) -> str:
+        return f"{track.strip()}|{car.strip()}"
+
+    def get_best(self, track: str, car: str) -> tuple[LapTrace, float] | None:
+        raw = self._best.get(self.key(track, car))
+        if not raw:
+            return None
+        try:
+            trace = _trace_from_json(raw)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return trace, float(raw["lap_time_s"])
+
+    def save_best(self, trace: LapTrace, lap_time_s: float) -> None:
+        payload = _trace_to_json(trace, lap_time_s)
+        self._best[self.key(trace.track, trace.car)] = payload
+        self._write_json(self.best_path, self._best)
+
+    def load_settings(self) -> Settings:
+        raw = self._read_json(self.settings_path)
+        if not raw:
+            return Settings()
+        settings = Settings()
+        for name in (
+            "muted",
+            "coaching",
+            "verbosity",
+            "volume",
+            "rate",
+            "voice_id",
+            "speed_unit",
+            "call_target_speed",
+            "cooldown_s",
+        ):
+            if name in raw:
+                setattr(settings, name, raw[name])
+        if settings.verbosity not in ("quiet", "normal", "chatty"):
+            settings.verbosity = "normal"
+        if settings.speed_unit not in ("km/h", "mph"):
+            settings.speed_unit = "km/h"
+        return settings
+
+    def save_settings(self, settings: Settings) -> None:
+        self._write_json(
+            self.settings_path,
+            {
+                "muted": settings.muted,
+                "coaching": settings.coaching,
+                "verbosity": settings.verbosity,
+                "volume": settings.volume,
+                "rate": settings.rate,
+                "voice_id": settings.voice_id,
+                "speed_unit": settings.speed_unit,
+                "call_target_speed": settings.call_target_speed,
+                "cooldown_s": settings.cooldown_s,
+            },
+        )
+
+    def write_summary(self, session_dir: Path, payload: dict, maps: dict[str, str]) -> Path:
+        session_dir.mkdir(parents=True, exist_ok=True)
+        target = session_dir / "summary.json"
+        body = dict(payload)
+        body["maps"] = {name: str(path) for name, path in maps.items()}
+        self._write_json(target, body)
+        lines = [
+            f"Track: {payload.get('track', '')}",
+            f"Car: {payload.get('car', '')}",
+            f"Best lap: {payload.get('best_lap', '')}",
+            f"Valid laps: {payload.get('valid_laps', 0)}",
+            "",
+            "Top corners",
+        ]
+        for row in payload.get("top_corners", []):
+            lines.append(
+                f"- {row['name']}: {row['average_loss_s']:.2f}s  {row.get('tip', '')}  "
+                f"target {row.get('target_speed', 0)} {row.get('unit', 'km/h')}"
+            )
+        if not payload.get("top_corners"):
+            lines.append("- no compared laps yet")
+        (session_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return target
+
+    def _read_json(self, path: Path) -> dict:
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+
+    def _write_json(self, path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        temporary.replace(path)
+
+
+def _round_list(values: list[float]) -> list[float]:
+    return [round(float(value), 3) for value in values]
+
+
+def _trace_to_json(trace: LapTrace, lap_time_s: float) -> dict:
+    return {
+        "version": 1,
+        "track": trace.track,
+        "car": trace.car,
+        "lap_time_s": lap_time_s,
+        "track_length_m": trace.track_length_m,
+        "bin_m": trace.bin_m,
+        "coverage": trace.coverage,
+        "speed": _round_list(trace.speed),
+        "throttle": _round_list(trace.throttle),
+        "brake": _round_list(trace.brake),
+        "steer": _round_list(trace.steer),
+        "x": _round_list(trace.x),
+        "z": _round_list(trace.z),
+        "lateral": _round_list(trace.lateral),
+        "edge": _round_list(trace.edge),
+        "front_slip": _round_list(trace.front_slip),
+        "abs_on": _round_list(trace.abs_on),
+    }
+
+
+def _trace_from_json(raw: dict) -> LapTrace:
+    speed = [float(v) for v in raw["speed"]]
+    count = len(speed)
+
+    def channel(name: str) -> list[float]:
+        values = raw.get(name)
+        if not values or len(values) != count:
+            return [0.0] * count
+        return [float(v) for v in values]
+
+    return LapTrace(
+        track=str(raw["track"]),
+        car=str(raw["car"]),
+        track_length_m=float(raw["track_length_m"]),
+        bin_m=float(raw.get("bin_m") or BIN_M),
+        speed=speed,
+        throttle=channel("throttle"),
+        brake=channel("brake"),
+        steer=channel("steer"),
+        x=channel("x"),
+        z=channel("z"),
+        lateral=channel("lateral"),
+        edge=channel("edge"),
+        front_slip=channel("front_slip"),
+        abs_on=channel("abs_on"),
+        coverage=float(raw.get("coverage") or 1.0),
+    )
