@@ -267,17 +267,32 @@ def _span(n: int, start: int, end: int):
         index = (index + 1) % n
 
 
-def window_for(corners: list[CornerMetrics], corner: CornerMetrics, length: float) -> tuple[float, float]:
-    """Distance window used to re-measure this corner on a later lap."""
+def window_for(
+    corners: list[CornerMetrics],
+    corner: CornerMetrics,
+    length: float,
+    earlier_brake_m: float | None = None,
+) -> tuple[float, float]:
+    """Distance window used to re-measure this corner on a later lap.
+
+    The window starts well before the reference brake point. If the last
+    attempt braked earlier, the window moves back to include that pedal.
+    """
+    from .trace import signed_delta_m
+
     previous_end = None
     for other in corners:
         if other.index == corner.index:
             break
         previous_end = other.end_dist_m
-    back = 100.0
+    anchor = corner.brake_dist_m
+    back = 200.0
+    if earlier_brake_m is not None and signed_delta_m(earlier_brake_m, anchor, length) < -1.0:
+        anchor = earlier_brake_m
+        back = max(back, 80.0)
     if previous_end is not None:
-        gap = forward_m(previous_end, corner.brake_dist_m, length)
-        back = min(100.0, max(25.0, gap - 15.0))
-    start = (corner.brake_dist_m - back) % length
-    end = (corner.end_dist_m + 30.0) % length
+        gap = forward_m(previous_end, anchor, length)
+        back = min(back, max(40.0, gap - 10.0))
+    start = (anchor - back) % length if length else anchor - back
+    end = (corner.end_dist_m + 40.0) % length if length else corner.end_dist_m + 40.0
     return start, end

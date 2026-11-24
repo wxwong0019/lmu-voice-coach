@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from .coach import CoachSession
 from .maps import write_corner_svg
-from .models import Settings, display_speed
+from .models import Cue, Settings, display_speed
 from .replay import ReplayClock, beginner_samples, demo_samples
 from .store import Store
 from .telemetry import FAILED_TO_INIT, LiveSource
@@ -56,7 +56,7 @@ class Engine:
         self.session = CoachSession(settings=settings)
         self.source = LiveSource()
         self.snapshot = Snapshot(coaching=settings.coaching, muted=settings.muted)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._replay: ReplayClock | None = None
@@ -74,94 +74,134 @@ class Engine:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join()
+        # The poll thread has left the mapping before it is unmapped.
         self.source.close()
         self._flush_summary()
         self.speaker.stop()
 
     def play_demo(self, kind: str = "reference", rate: float = 30.0) -> None:
         samples = demo_samples() if kind == "reference" else beginner_samples()
-        self.session = CoachSession(settings=self.settings)
-        self._loaded_key = ""
-        self._replay = ReplayClock(samples, rate)
+        self.play_samples(samples, rate)
+
+    def play_samples(self, samples, rate: float = 30.0) -> None:
         with self._lock:
+            self.session = CoachSession(settings=self.settings)
+            self._loaded_key = ""
+            self._replay = ReplayClock(samples, rate)
             self.snapshot.replay = True
             self.snapshot.last_tip = "Playing a recorded demo."
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             started = time.perf_counter()
-            if not self.settings.coaching:
+            with self._lock:
+                coaching = self.settings.coaching
+            if not coaching:
                 self._paint_idle()
-                time.sleep(0.1)
+                if self._stop.wait(0.1):
+                    break
                 continue
             sample = None
             status = ""
             connected = False
-            phrases: list[str] = []
-            if self._replay is not None:
-                due = self._replay.poll_due()
+            phrases: list[Cue] = []
+            with self._lock:
+                replay = self._replay
+                session = self.session
+            if replay is not None:
+                due = replay.poll_due()
                 connected = True
                 status = "Replay. No game needed."
-                for item in due:
-                    phrases.extend(self.session.feed(item))
-                sample = due[-1] if due else None
-                if self._replay.finished:
-                    self._replay = None
-                    self._flush_summary()
-                    with self._lock:
+                flush = False
+                with self._lock:
+                    if self._stop.is_set():
+                        break
+                    # play_demo may have swapped the session while we were outside the lock.
+                    if self._replay is not replay or self.session is not session:
+                        continue
+                    for item in due:
+                        phrases.extend(self.session.feed(item))
+                    sample = due[-1] if due else None
+                    if replay.finished:
+                        self._replay = None
+                        flush = True
                         self.snapshot.replay = False
+                if flush:
+                    self._flush_summary()
             else:
-                live = self.source.poll()
+                live = self.source.poll(self._stop)
+                if self._stop.is_set():
+                    break
                 connected = live.connected
                 status = live.detail or FAILED_TO_INIT
                 sample = live.sample
-                if sample is not None:
-                    self._ensure_reference(sample.track, sample.car)
-                    if self.settings.coaching:
+                with self._lock:
+                    if self._replay is not None or self.session is not session:
+                        continue
+                    if sample is not None and self.settings.coaching:
+                        self._ensure_reference(sample.track, sample.car)
                         phrases = self.session.feed(sample)
-            if phrases:
-                if not self.settings.muted:
-                    for phrase in phrases:
-                        self.speaker.say(phrase)
-                for phrase in phrases:
-                    self._log(phrase)
+            self._speak(phrases, sample)
             if status and status != self._last_status:
                 self._last_status = status
                 self._log(status)
             self._paint(sample, status, connected, phrases)
-            if self.session.laps_completed != self._saved_laps:
-                self._saved_laps = self.session.laps_completed
+            with self._lock:
+                completed = self.session.laps_completed
+            if completed != self._saved_laps:
+                self._saved_laps = completed
                 self._flush_summary()
             elapsed = time.perf_counter() - started
-            time.sleep(max(0.0, 0.05 - elapsed))
+            if self._stop.wait(max(0.0, 0.05 - elapsed)):
+                break
+
+    def _speak(self, phrases: list[Cue], sample) -> None:
+        if sample is not None and hasattr(self.speaker, "set_position"):
+            self.speaker.set_position(sample.lap_dist_m, sample.track_length_m)
+        if not phrases:
+            return
+        if not self.settings.muted:
+            for phrase in phrases:
+                self.speaker.say(phrase)
+        for phrase in phrases:
+            self._log(phrase.text)
 
     def _ensure_reference(self, track: str, car: str) -> None:
+        """Load the saved lap for this track and car, and drop any other combo."""
+        if not track or not car:
+            return
         key = f"{track}|{car}"
-        if not track or key == self._loaded_key:
+        if key == self._loaded_key:
             return
         self._loaded_key = key
+        switched = (self.session.track and self.session.track != track) or (self.session.car and self.session.car != car)
+        if switched:
+            self.session._switch_combo()
+        self.session.track = track
+        self.session.car = car
         loaded = self.store.get_best(track, car)
         if loaded is None:
+            self.session.status_note = "New car or track. Learning the first laps."
             return
         trace, lap_time = loaded
-        if self.session.reference is None or (self.session.track == track and self.session.car == car):
-            self.session.load_reference(trace, lap_time)
+        self.session.load_reference(trace, lap_time)
 
-    def _paint(self, sample, status: str, connected: bool, phrases: list[str]) -> None:
-        summary = []
-        for stat in self.session.top_corners(3):
-            target = display_speed(stat.target_mps, self.settings.speed_unit) if stat.target_mps else 0
-            summary.append(
-                f"{stat.name}  {stat.average_loss:.2f}s  {stat.last_phrase}  target {target} {self.settings.speed_unit}"
-            )
-        best = ""
-        if self.session.best_time_s:
-            from .models import format_lap_time
-
-            best = format_lap_time(self.session.best_time_s)
+    def _paint(self, sample, status: str, connected: bool, phrases: list[Cue]) -> None:
         with self._lock:
+            summary = []
+            for stat in self.session.top_corners(3):
+                target = display_speed(stat.target_mps, self.settings.speed_unit) if stat.target_mps else 0
+                summary.append(
+                    f"{stat.name}  {stat.average_loss:.2f}s  {stat.last_phrase}  target {target} {self.settings.speed_unit}"
+                )
+            best = ""
+            if self.session.best_time_s:
+                from .models import format_lap_time
+
+                best = format_lap_time(self.session.best_time_s)
             snap = self.snapshot
             snap.status = status
             snap.connected = connected
@@ -175,7 +215,7 @@ class Engine:
             snap.map_title = self.session.map_title
             snap.summary_path = str(self.session_dir / "summary.txt")
             if phrases:
-                snap.last_tip = phrases[-1]
+                snap.last_tip = phrases[-1].text
             if sample is not None:
                 snap.speed_mps = sample.speed_mps
                 snap.gear = _gear_label(sample.gear)
@@ -230,6 +270,10 @@ class Engine:
             return
 
     def _flush_summary(self) -> None:
+        with self._lock:
+            self._flush_summary_locked()
+
+    def _flush_summary_locked(self) -> None:
         if self.session.reference is not None and self.session.reference_time_s:
             self.store.save_best(self.session.reference, self.session.reference_time_s)
         maps = {}

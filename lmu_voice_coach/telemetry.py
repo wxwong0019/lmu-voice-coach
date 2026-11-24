@@ -119,16 +119,17 @@ def _plausible(sample: Sample) -> bool:
     return True
 
 
+def layout_smaller_message(actual: int, expected: int = LMU_SIZE) -> str:
+    return (
+        f"LMU_Data is open but the layout is smaller than expected "
+        f"({actual} bytes, this coach needs {expected}). "
+        "Update Le Mans Ultimate, or install one shared-memory plugin."
+    )
+
+
 def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
     if len(buf) < LMU_SIZE:
-        return LiveRead(
-            False,
-            LMU_NAME,
-            "Shared memory was found but the layout is smaller than this coach expects. "
-            "Update Le Mans Ultimate, or install one shared-memory plugin.",
-            None,
-            False,
-        )
+        return LiveRead(False, LMU_NAME, layout_smaller_message(len(buf)), None, False)
     tel_off = LMUObjectOut.telemetry.offset
     active = buf[tel_off + LMUTelemetryData.activeVehicles.offset]
     index = buf[tel_off + LMUTelemetryData.playerVehicleIdx.offset]
@@ -142,11 +143,13 @@ def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
     version = int.from_bytes(bytes(buf[generic_off + LMUGeneric.gameVersion.offset :][:4]), "little", signed=True)
     in_realtime = bool(info.mInRealtime)
     detail = f"LMU_Data, game version {version}"
-    if not has_car or index >= 104:
+    num_vehicles = int(info.mNumVehicles)
+    # Zero cars is "no player", not an invitation to scan all 104 slots.
+    if num_vehicles <= 0 or not has_car or index >= 104:
         return LiveRead(True, LMU_NAME, detail + ". Waiting for a car.", None, in_realtime)
     veh_off = tel_off + LMUTelemetryData.telemInfo.offset + index * ctypes.sizeof(LMUVehicleTelemetry)
     vehicle = _struct_at(buf, veh_off, LMUVehicleTelemetry)
-    scoring = _find_lmu_scoring(buf, int(vehicle.mID), int(info.mNumVehicles), index)
+    scoring = _find_lmu_scoring(buf, int(vehicle.mID), num_vehicles, index)
     sample = _sample_from_parts(
         t=float(vehicle.mElapsedTime),
         dist=float(scoring.mLapDist) if scoring is not None else 0.0,
@@ -194,13 +197,15 @@ def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
 
 
 def _find_lmu_scoring(buf, vehicle_id: int, num_vehicles: int, fallback_index: int):
+    if num_vehicles <= 0:
+        return None
     base = LMUObjectOut.scoring.offset
     # vehScoringInfo follows scoringInfo + the 12-byte stream size field.
     from .lmu_layout import LMUScoringData
 
     veh_base = base + LMUScoringData.vehScoringInfo.offset
     stride = ctypes.sizeof(LMUVehicleScoring)
-    count = max(0, min(int(num_vehicles) if num_vehicles else 104, 104))
+    count = max(0, min(int(num_vehicles), 104))
     found = None
     for index in range(count):
         item = _struct_at(buf, veh_base + index * stride, LMUVehicleScoring)
@@ -401,13 +406,18 @@ def plugin_dll_warning(plugins_folder: str) -> str:
     )
 
 
-def rest_api_is_up(timeout: float = 0.4) -> bool:
+def rest_api_is_up(timeout: float = 0.12, budget: float = 0.28) -> bool:
+    """Probe the local LMU REST port without stalling the poll thread."""
+    started = time.monotonic()
     hosts = ("http://127.0.0.1:6397", "http://[::1]:6397")
-    paths = ("/rest/watch/sessionInfo", "/rest/sessions", "/swagger/index.html")
+    paths = ("/rest/watch/sessionInfo",)
     for host in hosts:
         for path in paths:
+            remaining = budget - (time.monotonic() - started)
+            if remaining <= 0.02:
+                return False
             try:
-                with urllib.request.urlopen(host + path, timeout=timeout) as response:
+                with urllib.request.urlopen(host + path, timeout=min(timeout, remaining)) as response:
                     if getattr(response, "status", 200) < 500:
                         return True
             except Exception:
@@ -424,30 +434,53 @@ class _Mapping:
         self._close()
 
 
-def open_named_mapping(name: str, min_size: int) -> _Mapping | None:
-    """Open an existing mapping. Never creates one."""
+@dataclass
+class MapProbe:
+    """What open_named_mapping found. ``state`` is ok, missing, or short."""
+
+    mapping: _Mapping | None
+    size: int
+    state: str
+
+
+def probe_named_mapping(name: str, expected: int) -> MapProbe:
+    """Open an existing mapping. Never creates one.
+
+    A mapping that exists but is smaller than ``expected`` is reported as
+    ``short`` instead of looking like the game is not running.
+    """
     if sys.platform == "win32":
-        return _open_windows(name, min_size)
-    return _open_posix(name, min_size)
+        return _probe_windows(name, expected)
+    return _probe_posix(name, expected)
 
 
-def _open_posix(name: str, min_size: int) -> _Mapping | None:
-    path = Path("/dev/shm") / name
-    if not path.is_file() or path.stat().st_size < min_size:
+def open_named_mapping(name: str, min_size: int) -> _Mapping | None:
+    probed = probe_named_mapping(name, min_size)
+    if probed.state != "ok":
         return None
+    return probed.mapping
+
+
+def _probe_posix(name: str, expected: int) -> MapProbe:
+    path = Path("/dev/shm") / name
+    if not path.is_file():
+        return MapProbe(None, 0, "missing")
+    size = path.stat().st_size
+    if size < expected:
+        return MapProbe(None, size, "short")
     handle = open(path, "rb")
     import mmap
 
-    view = mmap.mmap(handle.fileno(), min_size, access=mmap.ACCESS_READ)
+    view = mmap.mmap(handle.fileno(), expected, access=mmap.ACCESS_READ)
 
     def close() -> None:
         view.close()
         handle.close()
 
-    return _Mapping(memoryview(view), close)
+    return MapProbe(_Mapping(memoryview(view), close), size, "ok")
 
 
-def _open_windows(name: str, min_size: int) -> _Mapping | None:
+def _probe_windows(name: str, expected: int) -> MapProbe:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenFileMappingW.argtypes = (ctypes.c_uint, ctypes.c_bool, ctypes.c_wchar_p)
     kernel32.OpenFileMappingW.restype = ctypes.c_void_p
@@ -463,21 +496,62 @@ def _open_windows(name: str, min_size: int) -> _Mapping | None:
     kernel32.UnmapViewOfFile.restype = ctypes.c_bool
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
     kernel32.CloseHandle.restype = ctypes.c_bool
+    kernel32.VirtualQuery.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    kernel32.VirtualQuery.restype = ctypes.c_size_t
     FILE_MAP_READ = 0x0004
     handle = kernel32.OpenFileMappingW(FILE_MAP_READ, False, name)
     if not handle:
-        return None
-    address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, min_size)
+        return MapProbe(None, 0, "missing")
+    address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, expected)
+    if address:
+        array = (ctypes.c_ubyte * expected).from_address(address)
+
+        def close() -> None:
+            kernel32.UnmapViewOfFile(address)
+            kernel32.CloseHandle(handle)
+
+        return MapProbe(_Mapping(memoryview(array), close), expected, "ok")
+    # The requested view did not fit. Map the whole object and measure it.
+    address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0)
     if not address:
         kernel32.CloseHandle(handle)
-        return None
-    array = (ctypes.c_ubyte * min_size).from_address(address)
+        return MapProbe(None, 0, "missing")
+    size = _mapped_region_size(kernel32, address)
+    if size < expected:
+        kernel32.UnmapViewOfFile(address)
+        kernel32.CloseHandle(handle)
+        return MapProbe(None, size, "short")
+    view_size = expected
+    array = (ctypes.c_ubyte * view_size).from_address(address)
 
-    def close() -> None:
+    def close_full() -> None:
         kernel32.UnmapViewOfFile(address)
         kernel32.CloseHandle(handle)
 
-    return _Mapping(memoryview(array), close)
+    return MapProbe(_Mapping(memoryview(array), close_full), size, "ok")
+
+
+def _mapped_region_size(kernel32, address) -> int:
+    """RegionSize from VirtualQuery. x64 MEMORY_BASIC_INFORMATION."""
+
+    class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BaseAddress", ctypes.c_uint64),
+            ("AllocationBase", ctypes.c_uint64),
+            ("AllocationProtect", ctypes.c_uint32),
+            ("PartitionId", ctypes.c_uint16),
+            ("_pad", ctypes.c_uint16),
+            ("RegionSize", ctypes.c_uint64),
+            ("State", ctypes.c_uint32),
+            ("Protect", ctypes.c_uint32),
+            ("Type", ctypes.c_uint32),
+        ]
+
+    info = MEMORY_BASIC_INFORMATION()
+    got = kernel32.VirtualQuery(address, ctypes.byref(info), ctypes.sizeof(info))
+    if not got:
+        return 0
+    return int(info.RegionSize)
 
 
 class LiveSource:
@@ -494,6 +568,7 @@ class LiveSource:
         self._plugin_note = ""
         self.smoother = DistanceSmoother()
         self._bad_frames = 0
+        self._short_detail = ""
 
     def close(self) -> None:
         for mapping in (self._lmu, self._tel, self._score):
@@ -502,17 +577,21 @@ class LiveSource:
         self._lmu = self._tel = self._score = None
         self._kind = ""
 
-    def poll(self) -> LiveRead:
+    def poll(self, stop=None) -> LiveRead:
+        if stop is not None and stop.is_set():
+            return LiveRead(False, "", "Stopped.", None, False)
         now = time.monotonic()
-        if self._kind == "" and now >= self._next_probe:
+        if self._kind in ("", "short") and now >= self._next_probe:
             self._try_connect()
             self._next_probe = now + 1.0
-        if self._kind == "lmu" and self._lmu is not None:
+        if self._kind == "short":
+            result = LiveRead(False, LMU_NAME, self._short_detail, None, False)
+        elif self._kind == "lmu" and self._lmu is not None:
             result = parse_lmu_buffer(self._lmu.data)
         elif self._kind == "rf2" and self._tel is not None and self._score is not None:
             result = parse_rf2_buffers(self._tel.data, self._score.data)
         else:
-            result = self._disconnected(now)
+            result = self._disconnected(now, stop)
         if result.sample is None and result.connected and "wrong" in result.detail:
             self._bad_frames += 1
             if self._bad_frames >= 8:
@@ -530,23 +609,34 @@ class LiveSource:
 
     def _try_connect(self) -> None:
         self.close()
-        lmu = open_named_mapping(LMU_NAME, LMU_SIZE)
-        if lmu is not None:
-            self._lmu = lmu
-            self._kind = "lmu"
-            self._note_plugins(lmu.data)
+        self._short_detail = ""
+        lmu = probe_named_mapping(LMU_NAME, LMU_SIZE)
+        if lmu.state == "short":
+            self._kind = "short"
+            self._short_detail = layout_smaller_message(lmu.size)
             return
-        tel = open_named_mapping(TELEMETRY_NAME, RF2_TELEMETRY_SIZE)
-        score = open_named_mapping(SCORING_NAME, RF2_SCORING_SIZE)
-        if tel is not None and score is not None:
-            self._tel = tel
-            self._score = score
+        if lmu.state == "ok" and lmu.mapping is not None:
+            self._lmu = lmu.mapping
+            self._kind = "lmu"
+            self._note_plugins(lmu.mapping.data)
+            return
+        tel = probe_named_mapping(TELEMETRY_NAME, RF2_TELEMETRY_SIZE)
+        score = probe_named_mapping(SCORING_NAME, RF2_SCORING_SIZE)
+        if tel.state == "ok" and score.state == "ok" and tel.mapping is not None and score.mapping is not None:
+            self._tel = tel.mapping
+            self._score = score.mapping
             self._kind = "rf2"
             return
-        if tel is not None:
-            tel.close()
-        if score is not None:
-            score.close()
+        if tel.state == "short" or score.state == "short":
+            self._kind = "short"
+            actual = tel.size if tel.state == "short" else score.size
+            self._short_detail = (
+                "The shared-memory plugin is open but the layout is smaller than expected "
+                f"({actual} bytes). Update the plugin, or remove extra copies and use LMU_Data."
+            )
+        for probed in (tel, score):
+            if probed.mapping is not None:
+                probed.mapping.close()
 
     def _note_plugins(self, buf) -> None:
         from .lmu_layout import LMUPathData
@@ -557,7 +647,9 @@ class LiveSource:
             return
         self._plugin_note = plugin_dll_warning(cstr(paths.pluginsFolder))
 
-    def _disconnected(self, now: float) -> LiveRead:
+    def _disconnected(self, now: float, stop=None) -> LiveRead:
+        if stop is not None and stop.is_set():
+            return LiveRead(False, "", "Stopped.", None, False)
         if now - self._rest_checked > 3.0:
             self._rest_checked = now
             self._rest_up = rest_api_is_up()

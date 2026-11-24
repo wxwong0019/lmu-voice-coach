@@ -98,6 +98,36 @@ def test_parse_lmu_player_car_including_line_and_slip():
     assert "1300" in result.detail
 
 
+def test_zero_vehicle_count_does_not_use_a_later_slot():
+    data = LMUObjectOut()
+    data.generic.gameVersion = 1300
+    data.telemetry.activeVehicles = 0
+    data.telemetry.playerHasVehicle = True
+    data.telemetry.playerVehicleIdx = 0
+    vehicle = data.telemetry.telemInfo[0]
+    vehicle.mID = 7
+    vehicle.mElapsedTime = 10
+    vehicle.mLocalVel.z = 30
+    vehicle.mGear = 3
+    vehicle.mEngineRPM = 7000
+    vehicle.mVehicleName = b"Oreca 07"
+    info = data.scoring.scoringInfo
+    info.mTrackName = b"Spa"
+    info.mLapDist = 7004.0
+    info.mNumVehicles = 0
+    info.mInRealtime = True
+    decoy = data.scoring.vehScoringInfo[50]
+    decoy.mID = 7
+    decoy.mLapDist = 1500.0
+    decoy.mIsPlayer = True
+    result = parse_lmu_buffer(_blob(data))
+    assert result.sample is None
+    assert "Waiting" in result.detail
+    from lmu_voice_coach.telemetry import _find_lmu_scoring
+
+    assert _find_lmu_scoring(b"", 7, 0, 0) is None
+
+
 def test_lmu_short_buffer_and_menus():
     short = parse_lmu_buffer(b"\x00" * 100)
     assert not short.connected

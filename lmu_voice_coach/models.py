@@ -109,6 +109,18 @@ class Settings:
 
 
 @dataclass(frozen=True, slots=True)
+class Cue:
+    """One line for the speaker, with enough context to drop it if it goes stale."""
+
+    text: str
+    kind: str = "other"  # lap, warning, corner, other
+    corner_index: int | None = None
+    corner_dist_m: float | None = None
+    queued_dist_m: float = 0.0
+    track_length_m: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class Tip:
     kind: str
     phrase: str

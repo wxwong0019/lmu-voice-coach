@@ -88,10 +88,14 @@ def measure_line(
 
     use_lateral = lateral_is_real(trace) and _lateral_moves(trace, indices)
     if use_lateral:
-        return _from_lateral(trace, indices, start_m, min_speed_dist_m, inside_sign_hint)
-    if world_is_real(trace, indices):
-        return _from_world(trace, indices, start_m, min_speed_dist_m, inside_sign_hint)
-    return empty
+        measured = _from_lateral(trace, indices, start_m, min_speed_dist_m, inside_sign_hint)
+    elif world_is_real(trace, indices):
+        measured = _from_world(trace, indices, start_m, min_speed_dist_m, inside_sign_hint)
+    else:
+        measured = empty
+    if inside_sign_hint in (1.0, -1.0):
+        measured = align_line_to_reference(measured, float(inside_sign_hint))
+    return measured
 
 
 def _lateral_moves(trace: LapTrace, indices: list[int]) -> bool:
@@ -211,18 +215,20 @@ def cross_track_m(reference: LapTrace, current: LapTrace, dist_m: float) -> floa
 
 
 def align_line_to_reference(current: dict[str, float], reference_sign: float) -> dict[str, float]:
-    """If the current lap picked the opposite inside, flip so deltas match."""
+    """Flip a line measured on the opposite inside into the reference frame.
+
+    Apex metres negate. Track-out is how far the car went toward the reference
+    outside, which is the old inside direction, so the old apex-inside (when
+    positive) becomes the new track-out. The old track-out pointed at the new
+    inside and is not reused.
+    """
     if reference_sign == 0 or current.get("inside_sign") == reference_sign:
         return current
+    old_inside = float(current.get("apex_inside_m", 0.0))
     flipped = dict(current)
     flipped["inside_sign"] = reference_sign
-    flipped["apex_inside_m"] = -current["apex_inside_m"]
-    flipped["track_out_m"] = max(0.0, -current["track_out_m"]) if current["track_out_m"] else 0.0
-    # Recompute track-out as the outside of the reference inside.
-    # The measure already used its own sign; negating inside metres is enough
-    # for apex. Track-out was 'how far the other way'. Keep the magnitude if
-    # the sign flipped, the outside of the new inside is the old inside.
-    flipped["track_out_m"] = max(0.0, current["apex_inside_m"]) if current["apex_inside_m"] < 0 else current["track_out_m"]
+    flipped["apex_inside_m"] = -old_inside
+    flipped["track_out_m"] = max(0.0, old_inside)
     return flipped
 
 

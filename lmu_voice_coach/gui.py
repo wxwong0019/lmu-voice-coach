@@ -214,7 +214,7 @@ class CoachApp:
         self.root.mainloop()
 
 
-def run_gui(store: Store | None = None, settings=None, auto_demo: str | None = None) -> None:
+def run_gui(store: Store | None = None, settings=None, auto_demo: str | None = None, replay_path=None) -> None:
     store = store or Store()
     settings = settings or store.load_settings()
     speaker = make_speaker()
@@ -223,6 +223,10 @@ def run_gui(store: Store | None = None, settings=None, auto_demo: str | None = N
     if settings.voice_id:
         speaker.set_voice(settings.voice_id)
     engine = Engine(store, settings, speaker)
-    if auto_demo:
+    if replay_path is not None:
+        from .replay import load_replay
+
+        engine.play_samples(load_replay(replay_path), 30)
+    elif auto_demo:
         engine.play_demo(auto_demo, 40 if auto_demo == "reference" else 8)
     CoachApp(engine).run()

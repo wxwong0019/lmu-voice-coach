@@ -323,7 +323,8 @@ def drive(samples: list[Sample], settings: Settings, store: Store | None = None)
             session.load_reference(trace, lap_time)
     spoken: list[str] = []
     for sample in samples:
-        spoken.extend(session.feed(sample))
+        for cue in session.feed(sample):
+            spoken.append(cue.text)
     if store is not None and session.reference is not None and session.reference_time_s:
         store.save_best(session.reference, session.reference_time_s)
         session_dir = store.sessions / "replay"

@@ -155,9 +155,10 @@ From a source checkout:
 python -m lmu_voice_coach --demo --text-only
 python -m lmu_voice_coach --demo-beginner --text-only
 python -m lmu_voice_coach --replay some_laps.json --text-only
+python -m lmu_voice_coach --replay some_laps.json
 ```
 
-`--demo` drives three synthetic laps. The third lap should say `Turn 3: brake … metres later`. `--demo-beginner` dumps the pedal and should say to release it more smoothly. The window's **Demo** and **Beginner demo** buttons play the same laps out loud on Windows.
+`--text-only` prints tips and needs `--demo`, `--demo-beginner`, or `--replay`. Without `--text-only`, `--demo` and `--replay` open the window and play there. `--demo` drives three synthetic laps and should say `Turn 3: brake … metres later`. `--demo-beginner` dumps the pedal and should say to release it more smoothly. The window's **Demo** and **Beginner demo** buttons play the same laps out loud on Windows.
 
 Tests:
 

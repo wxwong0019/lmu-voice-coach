@@ -10,13 +10,16 @@ from .corners import detect_corners, measure_window, window_for
 from .line import plot_points
 from .models import (
     CornerAdvice,
+    CornerMetrics,
+    Cue,
     Sample,
     Settings,
     Tip,
+    display_speed,
     format_lap_time,
     lap_callout,
 )
-from .trace import FinishedLap, LapBuilder, LapTrace
+from .trace import FinishedLap, LapBuilder, LapTrace, forward_m, signed_delta_m, trace_from_samples
 
 
 @dataclass
@@ -59,6 +62,13 @@ class CoachSession:
     car: str = ""
     status_note: str = "Waiting for the first laps"
     phrases_spoken: list[str] = field(default_factory=list)
+    last_attempt: dict[int, CornerMetrics] = field(default_factory=dict)
+    reviewed: set[int] = field(default_factory=set)
+    spoken_kind: dict[int, str] = field(default_factory=dict)
+    last_warning_t: float = -1e9
+    _lock_seen: bool = False
+    _spin_seen: bool = False
+    _off_seen: bool = False
 
     def load_reference(self, trace: LapTrace, lap_time_s: float) -> None:
         self.reference = trace
@@ -68,14 +78,19 @@ class CoachSession:
         self.track = trace.track
         self.car = trace.car
         self.status_note = f"Reference {format_lap_time(lap_time_s)}"
-        self.plan = {}
+        self.plan = self._reference_plan()
 
-    def feed(self, sample: Sample) -> list[str]:
+    def feed(self, sample: Sample) -> list[Cue]:
         if not self.settings.coaching:
             return []
+        changed = False
+        if sample.track and self.track and sample.track != self.track:
+            changed = True
+        if sample.car and self.car and sample.car != self.car:
+            changed = True
+        if changed:
+            self._switch_combo()
         if sample.track:
-            if self.track and sample.track != self.track:
-                self._switch_combo()
             self.track = sample.track
         if sample.car:
             self.car = sample.car
@@ -83,23 +98,34 @@ class CoachSession:
             self.lap_seen = sample.lap_number
         elif sample.lap_number != self.lap_seen:
             self.spoken.clear()
+            self.spoken_kind.clear()
+            self.reviewed.clear()
             self.lap_seen = sample.lap_number
 
-        phrases: list[str] = []
+        cues: list[Cue] = []
         finished = self.builder.push(sample)
         if finished is not None:
-            phrases.extend(self._on_lap(finished))
+            cues.extend(self._on_lap(finished, sample))
         if self.reference is None:
             allow_intro = self.settings.verbosity != "quiet"
-            phrases.extend(self.beginner.feed(sample, allow_intro, max(8.0, self.settings.cooldown_s)))
+            for text in self.beginner.feed(sample, allow_intro, max(8.0, self.settings.cooldown_s)):
+                kind = "warning" if text.startswith("ease the brake") or text.startswith("ease the throttle") else "other"
+                cues.append(self._cue(text, kind, sample))
         else:
+            warning = self._incident_cue(sample)
+            if warning is not None:
+                cues.append(warning)
+            if isinstance(self.reference, LapTrace):
+                review = self._review_previous(sample)
+                if review is not None:
+                    cues.append(review)
             tip = self._corner_tip(sample)
-            if tip:
-                phrases.append(tip)
-        if phrases:
-            self.last_tip = phrases[-1]
-            self.phrases_spoken.extend(phrases)
-        return phrases
+            if tip is not None:
+                cues.append(tip)
+        if cues:
+            self.last_tip = cues[-1].text
+            self.phrases_spoken.extend(cue.text for cue in cues)
+        return cues
 
     def _switch_combo(self) -> None:
         self.reference = None
@@ -108,25 +134,64 @@ class CoachSession:
         self.plan = {}
         self.stats = {}
         self.last_advices = []
+        self.last_attempt = {}
+        self.reviewed.clear()
+        self.spoken.clear()
+        self.spoken_kind.clear()
         self.best_time_s = None
+        self._lock_seen = False
+        self._spin_seen = False
+        self._off_seen = False
+        self.builder.reset_lap()
         self.status_note = "New car or track. Learning the first laps."
 
-    def _on_lap(self, finished: FinishedLap) -> list[str]:
+    def _cue(self, text: str, kind: str, sample: Sample, corner: CornerMetrics | None = None, dist_m: float | None = None) -> Cue:
+        return Cue(
+            text=text,
+            kind=kind,
+            corner_index=None if corner is None else corner.index,
+            corner_dist_m=dist_m if dist_m is not None else (None if corner is None else corner.brake_dist_m),
+            queued_dist_m=sample.lap_dist_m,
+            track_length_m=sample.track_length_m,
+        )
+
+    def _reference_plan(self) -> dict[int, Tip]:
+        """Target speeds from the reference so the next lap is not silent."""
+        if not self.corners:
+            return {}
+        chosen = list(self.corners)
+        if self.settings.verbosity == "quiet":
+            chosen = chosen[:1]
+        elif self.settings.verbosity == "normal":
+            chosen = chosen[:4]
+        plan: dict[int, Tip] = {}
+        for corner in chosen:
+            speed = display_speed(corner.min_speed_mps, self.settings.speed_unit)
+            plan[corner.index] = Tip(
+                kind="target_speed",
+                phrase=target_speed_phrase(corner.name, corner.min_speed_mps, self.settings.speed_unit),
+                loss_s=0.04,
+                corner=corner.name,
+                value=float(speed),
+            )
+        return plan
+
+    def _on_lap(self, finished: FinishedLap, sample: Sample) -> list[Cue]:
         self.laps_completed += 1
-        phrases: list[str] = []
+        cues: list[Cue] = []
         if not finished.valid or finished.trace is None:
             if self.settings.verbosity != "quiet":
-                phrases.append("that lap didn't count")
+                cues.append(self._cue("that lap didn't count", "lap", sample))
             self.status_note = finished.reason or "lap discarded"
-            return phrases
+            return cues
 
         self.valid_laps += 1
         self.last_trace = finished.trace
         previous_best = self.best_time_s
         is_new_best = previous_best is None or finished.lap_time_s < previous_best - 0.01
-        phrases.append(lap_callout(finished.lap_time_s, previous_best))
+        cues.append(self._cue(lap_callout(finished.lap_time_s, previous_best), "lap", sample))
 
-        if self.reference is None:
+        if not isinstance(self.reference, LapTrace):
             self._adopt(finished)
             self.status_note = f"Reference {format_lap_time(finished.lap_time_s)}"
         else:
@@ -134,16 +199,18 @@ class CoachSession:
             self.last_advices = advices
             self._update_stats(advices)
             self._update_map(advices, finished.trace)
+            for advice in advices:
+                if advice.current is not None:
+                    self.last_attempt[advice.index] = advice.current
             self.plan = choose_plan(advices, self.settings)
             if is_new_best:
                 self._adopt(finished)
-                self.plan = {}
                 self.status_note = f"New reference {format_lap_time(finished.lap_time_s)}"
             else:
                 self.status_note = f"Reference {format_lap_time(self.reference_time_s or 0)}"
         if is_new_best:
             self.best_time_s = finished.lap_time_s
-        return phrases
+        return cues
 
     def _adopt(self, finished: FinishedLap) -> None:
         assert finished.trace is not None
@@ -152,13 +219,19 @@ class CoachSession:
         self.corners = detect_corners(finished.trace)
         self.track = finished.trace.track
         self.car = finished.trace.car
+        self.last_attempt = {}
+        self.plan = self._reference_plan()
 
     def _compare(self, trace: LapTrace) -> list[CornerAdvice]:
-        assert self.reference is not None
+        assert isinstance(self.reference, LapTrace)
         length = trace.track_length_m or self.reference.track_length_m
         advices: list[CornerAdvice] = []
         for corner in self.corners:
-            start, end = window_for(self.corners, corner, length)
+            earlier = None
+            previous = self.last_attempt.get(corner.index)
+            if previous is not None:
+                earlier = previous.brake_dist_m
+            start, end = window_for(self.corners, corner, length, earlier_brake_m=earlier)
             # Measure both laps on the same window so a few metres of
             # detector jitter does not look like a driving error.
             reference = measure_window(
@@ -177,7 +250,7 @@ class CoachSession:
                 name=corner.name,
                 corner_index=corner.index,
             )
-            advices.append(compare_metrics(reference, current, length))
+            advices.append(compare_metrics(reference, current, length, traces=(self.reference, trace)))
         return advices
 
     def _update_stats(self, advices: list[CornerAdvice]) -> None:
@@ -204,7 +277,21 @@ class CoachSession:
         self.map_cur = plot_points(current, pad_start, end)
         self.map_title = worst.name
 
-    def _corner_tip(self, sample: Sample) -> str | None:
+    def _anchor_brake(self, corner: CornerMetrics, length: float) -> float:
+        anchor = corner.brake_dist_m
+        last = self.last_attempt.get(corner.index)
+        if last is not None and signed_delta_m(last.brake_dist_m, anchor, length) < 0:
+            anchor = last.brake_dist_m
+        return anchor
+
+    def _approach_reach(self, corner: CornerMetrics, length: float) -> float:
+        extra = 0.0
+        last = self.last_attempt.get(corner.index)
+        if last is not None:
+            extra = max(0.0, -signed_delta_m(last.brake_dist_m, corner.brake_dist_m, length))
+        return min(360.0, 230.0 + extra)
+
+    def _corner_tip(self, sample: Sample) -> Cue | None:
         if not self.plan or sample.track_length_m <= 100:
             return None
         if not _clear_to_talk(sample):
@@ -216,12 +303,118 @@ class CoachSession:
             tip = self.plan.get(corner.index)
             if tip is None or corner.index in self.spoken:
                 continue
-            ahead = (corner.brake_dist_m - sample.lap_dist_m) % length
-            if 35.0 <= ahead <= 170.0 and sample.brake < 0.12 and abs(sample.steering) < 0.28:
+            anchor = self._anchor_brake(corner, length)
+            ahead = (anchor - sample.lap_dist_m) % length
+            if 30.0 <= ahead <= self._approach_reach(corner, length) and sample.brake < 0.12 and abs(sample.steering) < 0.28:
                 self.spoken.add(corner.index)
+                self.spoken_kind[corner.index] = tip.kind
                 self.last_tip_t = sample.t
-                return tip.phrase
+                return self._cue(tip.phrase, "corner", sample, corner, dist_m=anchor)
         return None
+
+    def _review_previous(self, sample: Sample) -> Cue | None:
+        """Speak about the corner just exited, from this lap's own trace."""
+        if not isinstance(self.reference, LapTrace) or not self.corners:
+            return None
+        if sample.track_length_m <= 100 or not _clear_to_talk(sample):
+            return None
+        length = sample.track_length_m
+        for corner in self.corners:
+            if corner.index in self.reviewed:
+                continue
+            passed = forward_m(corner.end_dist_m, sample.lap_dist_m, length)
+            if not 12.0 <= passed <= 110.0:
+                continue
+            measured = self._measure_attempt(corner, sample)
+            if measured is None:
+                if passed > 80.0:
+                    self.reviewed.add(corner.index)
+                continue
+            self.reviewed.add(corner.index)
+            self.last_attempt[corner.index] = measured
+            if self.spoken_kind.get(corner.index) not in (None, "target_speed"):
+                continue
+            start, end = window_for(
+                self.corners,
+                corner,
+                length,
+                earlier_brake_m=measured.brake_dist_m,
+            )
+            reference = measure_window(
+                self.reference,
+                start,
+                end,
+                inside_sign=corner.inside_sign,
+                name=corner.name,
+                corner_index=corner.index,
+            )
+            trace = self._partial_trace()
+            if trace is None:
+                continue
+            advice = compare_metrics(reference, measured, length, traces=(self.reference, trace))
+            if advice.tip is None or advice.rank_loss_s < self.settings.speak_loss_threshold():
+                continue
+            self.spoken.add(corner.index)
+            self.spoken_kind[corner.index] = advice.tip.kind
+            self.last_tip_t = sample.t
+            return self._cue(advice.tip.phrase, "corner", sample, corner, dist_m=measured.brake_dist_m)
+        return None
+
+    def _partial_trace(self) -> LapTrace | None:
+        samples = [item for item in self.builder.samples if not item.in_pits]
+        if len(samples) < 10:
+            return None
+        return trace_from_samples(samples)
+
+    def _measure_attempt(self, corner: CornerMetrics, sample: Sample) -> CornerMetrics | None:
+        trace = self._partial_trace()
+        if trace is None or not isinstance(self.reference, LapTrace):
+            return None
+        length = trace.track_length_m or sample.track_length_m
+        earlier = corner.brake_dist_m
+        last = self.last_attempt.get(corner.index)
+        if last is not None:
+            earlier = last.brake_dist_m
+        start, end = window_for(self.corners, corner, length, earlier_brake_m=earlier)
+        if not _samples_cover(self.builder.samples, start, end, length):
+            return None
+        return measure_window(
+            trace,
+            start,
+            end,
+            inside_sign=corner.inside_sign,
+            name=corner.name,
+            corner_index=corner.index,
+        )
+
+    def _incident_cue(self, sample: Sample) -> Cue | None:
+        """Lockup, spin and off-track, spoken once the car is straight again."""
+        if sample.front_slip > 8.0 and sample.brake > 0.25:
+            self._lock_seen = True
+        if sample.rear_slip > 6.0 and sample.speed_mps > 12:
+            self._spin_seen = True
+        if _off_track(sample):
+            self._off_seen = True
+        if not (self._lock_seen or self._spin_seen or self._off_seen):
+            return None
+        if not _clear_to_talk(sample):
+            return None
+        if sample.t - self.last_warning_t < 8.0:
+            self._lock_seen = False
+            self._spin_seen = False
+            self._off_seen = False
+            return None
+        if self._lock_seen:
+            text = "ease the brake, the fronts are locking"
+        elif self._spin_seen:
+            text = "ease the throttle, the rears are spinning"
+        else:
+            text = "you went off track"
+        self._lock_seen = False
+        self._spin_seen = False
+        self._off_seen = False
+        self.last_warning_t = sample.t
+        return self._cue(text, "warning", sample)
 
     def top_corners(self, limit: int = 3) -> list[CornerStat]:
         ranked = [stat for stat in self.stats.values() if stat.losses]
@@ -255,11 +448,35 @@ class CoachSession:
 
 
 def display_target(mps: float, unit: str) -> int:
-    from .models import display_speed
-
     if mps <= 0:
         return 0
     return display_speed(mps, unit)
+
+
+def _samples_cover(samples: list[Sample], start_m: float, end_m: float, length: float) -> bool:
+    if length <= 0:
+        return False
+    span = forward_m(start_m, end_m, length)
+    if span <= 0 or span > length * 0.5:
+        return False
+    hits = 0
+    for item in samples:
+        if item.in_pits:
+            continue
+        along = forward_m(start_m, item.lap_dist_m, length)
+        if along <= span:
+            hits += 1
+            if hits >= 5:
+                return True
+    return False
+
+
+def _off_track(sample: Sample) -> bool:
+    if sample.track_edge_m < -0.3:
+        return True
+    if sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.4:
+        return True
+    return False
 
 
 def _clear_to_talk(sample: Sample) -> bool:

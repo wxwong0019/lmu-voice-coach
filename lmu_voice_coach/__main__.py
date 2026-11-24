@@ -58,14 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"LMU Voice Coach {__version__}")
     args = parser.parse_args(argv)
 
-    text = args.text_only or args.demo or args.demo_beginner or args.replay
-    # A bare launch opens the window. Demos default to text when there is no display
-    # request; pass neither --text-only nor a demo flag to get the window, and pass
-    # --demo without --text-only to play the demo inside the window.
-    wants_window = not args.text_only and not (args.demo_beginner and args.text_only)
-    if args.text_only or (args.replay and args.text_only):
-        wants_window = False
-    if args.text_only:
+    # --text-only prints and exits. Anything else opens the window, including
+    # --demo, --demo-beginner and --replay so a file can play in the GUI.
+    wants_window = not args.text_only
+    if not wants_window:
         settings = Settings()
         if args.demo_beginner:
             lines = run_text(beginner_samples(), settings)
@@ -75,27 +71,23 @@ def main(argv: list[str] | None = None) -> int:
             lines = run_text(load_replay(args.replay), settings)
             _print_lines(lines)
             return 0
-        if args.demo or True:
-            # --text-only with no file is the reference demo.
+        if args.demo:
             lines = run_text(demo_samples(), settings)
             _print_lines(lines)
             return 0 if _demo_ok(lines) else 1
+        parser.error("--text-only needs --demo, --demo-beginner, or --replay")
 
     from .gui import run_gui
 
     auto = None
+    replay_path = None
     if args.demo:
         auto = "reference"
     elif args.demo_beginner:
         auto = "beginner"
     elif args.replay:
-        # Window replay uses the text path unless we are explicitly graphical.
-        # Playing an arbitrary file in the window is the Demo button's job;
-        # a file on the command line stays text so CI can run it headless.
-        lines = run_text(load_replay(args.replay), Settings())
-        _print_lines(lines)
-        return 0
-    run_gui(auto_demo=auto)
+        replay_path = args.replay
+    run_gui(auto_demo=auto, replay_path=replay_path)
     return 0
 
 
