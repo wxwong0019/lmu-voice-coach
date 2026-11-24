@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from tkinter import ttk
 
 from .engine import Engine
 from .maps import normalise
 from .models import display_speed
+from .overlay import HOTKEYS, clamp_opacity, clamp_position, clamp_scale, normalise_hotkey
+from .overlay_window import GlobalHotkey, OverlayWindow
 from .speech import make_speaker
 from .store import Store
 
@@ -28,11 +31,23 @@ class CoachApp:
         self.root = tk.Tk()
         self.root.title("LMU Voice Coach")
         self.root.configure(bg=BG)
-        self.root.geometry("460x760")
-        self.root.minsize(400, 640)
+        self.root.geometry("460x900")
+        self.root.minsize(400, 760)
+        self._hotkey_at = 0.0
         self._build()
+        self.overlay_win = OverlayWindow(
+            self.root,
+            get_settings=lambda: self.engine.settings,
+            get_inputs=self.engine.copy_overlay,
+            get_adjust=lambda: bool(self.overlay_move.get()),
+            on_move=self._overlay_moved,
+            on_scale=self._overlay_scaled,
+        )
+        self.hotkey = GlobalHotkey(self.root, self._on_hotkey)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._ui_ready = True
+        self.hotkey.start(self.engine.settings.overlay_hotkey)
+        self._sync_overlay()
         self._tick()
 
     def _build(self) -> None:
@@ -113,6 +128,40 @@ class CoachApp:
         self.volume.set(int(self.engine.settings.volume * 100))
         self.volume.pack(side="left")
 
+        glass = tk.Frame(outer, bg=BG)
+        glass.pack(fill="x", pady=(6, 2))
+        self.overlay_on = tk.BooleanVar(value=self.engine.settings.overlay_enabled)
+        self.overlay_check = tk.Checkbutton(
+            glass, text=f"Track overlay ({self.engine.settings.overlay_hotkey})",
+            variable=self.overlay_on, command=self._apply_settings,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        )
+        self.overlay_check.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.overlay_move = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            glass, text="Move overlay", variable=self.overlay_move, command=self._sync_overlay,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        ).grid(row=0, column=2, sticky="w", padx=(8, 0))
+        tk.Label(glass, text="Key", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w")
+        self.hotkey_var = tk.StringVar(value=self.engine.settings.overlay_hotkey)
+        self.hotkey_box = ttk.Combobox(glass, textvariable=self.hotkey_var, values=HOTKEYS, width=5, state="readonly")
+        self.hotkey_box.grid(row=1, column=1, sticky="w")
+        self.hotkey_box.bind("<<ComboboxSelected>>", lambda _e: self._apply_settings())
+        tk.Label(glass, text="Opacity", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=2, column=0, sticky="w")
+        self.overlay_opacity = tk.Scale(
+            glass, from_=35, to=100, orient="horizontal", bg=BG, fg=TEXT, highlightthickness=0,
+            troughcolor=BAR_BG, command=lambda _v: self._apply_settings(), length=140, showvalue=False,
+        )
+        self.overlay_opacity.set(int(self.engine.settings.overlay_opacity * 100))
+        self.overlay_opacity.grid(row=2, column=1, columnspan=2, sticky="w")
+        tk.Label(glass, text="Size", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=3, column=0, sticky="w")
+        self.overlay_size = tk.Scale(
+            glass, from_=60, to=200, orient="horizontal", bg=BG, fg=TEXT, highlightthickness=0,
+            troughcolor=BAR_BG, command=lambda _v: self._apply_settings(), length=140, showvalue=False,
+        )
+        self.overlay_size.set(int(self.engine.settings.overlay_scale * 100))
+        self.overlay_size.grid(row=3, column=1, columnspan=2, sticky="w")
+
         self.tip = tk.Label(outer, text="", bg=BG, fg=AMBER, font=("Segoe UI", 12, "bold"), wraplength=420, justify="left")
         self.tip.pack(anchor="w", pady=(8, 2))
         self.note = tk.Label(outer, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9))
@@ -136,6 +185,13 @@ class CoachApp:
         settings.call_target_speed = bool(self.call_speed.get())
         settings.rate = int(self.rate.get())
         settings.volume = int(self.volume.get()) / 100.0
+        settings.overlay_enabled = bool(self.overlay_on.get())
+        settings.overlay_opacity = clamp_opacity(int(self.overlay_opacity.get()) / 100.0)
+        settings.overlay_scale = clamp_scale(int(self.overlay_size.get()) / 100.0)
+        settings.overlay_hotkey = normalise_hotkey(self.hotkey_var.get())
+        self.overlay_check.configure(text=f"Track overlay ({settings.overlay_hotkey})")
+        self.hotkey.rebind(settings.overlay_hotkey)
+        self._sync_overlay()
         self.engine.speaker.set_rate(settings.rate)
         self.engine.speaker.set_volume(settings.volume)
         names = list(self.voice["values"])
@@ -146,6 +202,28 @@ class CoachApp:
                 settings.voice_id = self.engine.speaker.voices[index][0]
                 self.engine.speaker.set_voice(settings.voice_id)
         self.engine.store.save_settings(settings)
+
+    def _sync_overlay(self) -> None:
+        if not getattr(self, "_ui_ready", False):
+            return
+        self.overlay_win.set_visible(bool(self.engine.settings.overlay_enabled))
+
+    def _on_hotkey(self) -> None:
+        now = time.monotonic()
+        if now - self._hotkey_at < 0.35:
+            return
+        self._hotkey_at = now
+        self.overlay_on.set(not self.overlay_on.get())
+        self._apply_settings()
+
+    def _overlay_moved(self, x: int, y: int) -> None:
+        settings = self.engine.settings
+        settings.overlay_x = clamp_position(x, settings.overlay_x)
+        settings.overlay_y = clamp_position(y, settings.overlay_y)
+        self.engine.store.save_settings(settings)
+
+    def _overlay_scaled(self, scale: float) -> None:
+        self.overlay_size.set(int(round(clamp_scale(scale) * 100)))
 
     def _toggle_run(self) -> None:
         self.engine.settings.coaching = not self.engine.settings.coaching
@@ -206,6 +284,8 @@ class CoachApp:
             line(cur_n, GREEN, 2)
 
     def _close(self) -> None:
+        self.hotkey.stop()
+        self.overlay_win.close()
         self.engine.stop()
         self.root.destroy()
 

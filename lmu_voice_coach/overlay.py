@@ -1,0 +1,327 @@
+"""What the track overlay shows. No window, no drawing.
+
+The coaching loop only copies an OverlayInputs value. The window turns
+that into an OverlayFrame on its own timer and skips the redraw when the
+signature has not changed.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from .models import Settings, display_speed
+from .trace import LapTrace, forward_m, signed_delta_m
+
+# Bar runs from empty at this many metres out to full at the brake point.
+LOOKAHEAD_M = 160.0
+# Same phrase the voice uses, shown once the corner is this close.
+APPROACH_M = 230.0
+# Keep the marker full for a few metres after the brake point, then move on.
+HOLD_PAST_M = 12.0
+# How long the line the voice just spoke stays on the glass.
+TIP_STICK_S = 4.0
+MIN_SCALE = 0.6
+MAX_SCALE = 2.0
+MIN_OPACITY = 0.35
+MAX_OPACITY = 1.0
+DEFAULT_HOTKEY = "F8"
+HOTKEYS = tuple(f"F{index}" for index in range(1, 13))
+
+
+def clamp_scale(value: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if math.isnan(number) or math.isinf(number):
+        return 1.0
+    return min(MAX_SCALE, max(MIN_SCALE, number))
+
+
+def clamp_opacity(value: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.88
+    if math.isnan(number) or math.isinf(number):
+        return 0.88
+    return min(MAX_OPACITY, max(MIN_OPACITY, number))
+
+
+def normalise_hotkey(value: object) -> str:
+    text = str(value or "").strip().upper()
+    if text in HOTKEYS:
+        return text
+    return DEFAULT_HOTKEY
+
+
+def clamp_position(value: object, default: int = 80) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return min(10000, max(-200, number))
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayInputs:
+    """Plain numbers copied off the coaching thread. Immutable."""
+
+    last_tip: str = ""
+    last_tip_age_s: float | None = None
+    plan_phrase: str = ""
+    corner_name: str = ""
+    target_speed_mps: float = 0.0
+    distance_to_brake_m: float | None = None
+    throttle: float = 0.0
+    brake: float = 0.0
+    lap_elapsed_s: float | None = None
+    reference_elapsed_s: float | None = None
+    speed_unit: str = "km/h"
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayFrame:
+    tip: str
+    corner_name: str
+    target_speed_text: str
+    distance_m: float | None
+    marker_fill: float
+    marker_label: str
+    throttle: float
+    brake: float
+    delta_s: float | None
+    delta_text: str
+    delta_kind: str  # ahead, behind, even, none
+
+
+def cumulative_time(trace: LapTrace) -> list[float]:
+    """Seconds to reach each distance bin, from the start line. Built once per lap."""
+    count = trace.bin_count()
+    elapsed = [0.0] * count
+    if count == 0 or trace.bin_m <= 0:
+        return elapsed
+    total = 0.0
+    step = trace.bin_m
+    for index in range(count):
+        elapsed[index] = total
+        total += step / max(trace.speed[index], 1.0)
+    return elapsed
+
+
+def elapsed_at(cum: list[float], dist_m: float, bin_m: float, length: float) -> float:
+    count = len(cum)
+    if count == 0 or bin_m <= 0 or length <= 0:
+        return 0.0
+    pos = (dist_m % length) / bin_m
+    if pos >= count:
+        pos = count - 1e-6
+    index = int(pos)
+    if index >= count - 1:
+        return cum[-1]
+    frac = pos - index
+    return cum[index] + (cum[index + 1] - cum[index]) * frac
+
+
+def marker_fill(distance_m: float, lookahead_m: float = LOOKAHEAD_M) -> float:
+    if lookahead_m <= 0 or distance_m <= 0:
+        return 1.0
+    if distance_m >= lookahead_m:
+        return 0.0
+    return 1.0 - distance_m / lookahead_m
+
+
+def choose_tip(
+    last_tip: str,
+    plan_phrase: str,
+    distance_m: float | None,
+    last_tip_age_s: float | None = None,
+    approach_m: float = APPROACH_M,
+    stick_s: float = TIP_STICK_S,
+) -> str:
+    """The line on the glass is the line the voice says.
+
+    A tip spoken in the last few seconds stays up, because that is the current
+    sentence. After it ages out, the approach shows the next planned phrase,
+    which is the same sentence the voice will use.
+    """
+    if last_tip and last_tip_age_s is not None and 0.0 <= last_tip_age_s <= stick_s:
+        return last_tip
+    if plan_phrase and distance_m is not None and distance_m <= approach_m:
+        return plan_phrase
+    if last_tip:
+        return last_tip
+    return plan_phrase or ""
+
+
+def live_delta_s(lap_elapsed_s: float | None, reference_elapsed_s: float | None) -> float | None:
+    if lap_elapsed_s is None or reference_elapsed_s is None:
+        return None
+    if lap_elapsed_s < 0.3:
+        return None
+    return lap_elapsed_s - reference_elapsed_s
+
+
+def format_delta(delta_s: float | None) -> str:
+    if delta_s is None or math.isnan(delta_s) or math.isinf(delta_s):
+        return "—"
+    shown = max(-99.9, min(99.9, delta_s))
+    return f"{shown:+.2f}"
+
+
+def delta_kind(delta_s: float | None) -> str:
+    if delta_s is None or math.isnan(delta_s) or math.isinf(delta_s):
+        return "none"
+    if delta_s > 0.02:
+        return "behind"
+    if delta_s < -0.02:
+        return "ahead"
+    return "even"
+
+
+def _pedal(value: float) -> float:
+    if value != value:  # NaN
+        return 0.0
+    return min(1.0, max(0.0, float(value)))
+
+
+def frame_from_inputs(inputs: OverlayInputs) -> OverlayFrame:
+    distance = inputs.distance_to_brake_m
+    fill = 0.0 if distance is None else marker_fill(distance)
+    if distance is None:
+        label = ""
+    elif distance <= 0.5:
+        label = "now"
+    else:
+        label = f"{int(math.floor(distance + 0.5))} m"
+    speed = ""
+    if inputs.corner_name and inputs.target_speed_mps > 0:
+        speed = f"{display_speed(inputs.target_speed_mps, inputs.speed_unit)} {inputs.speed_unit}"
+    delta = live_delta_s(inputs.lap_elapsed_s, inputs.reference_elapsed_s)
+    return OverlayFrame(
+        tip=choose_tip(inputs.last_tip, inputs.plan_phrase, distance, inputs.last_tip_age_s),
+        corner_name=inputs.corner_name,
+        target_speed_text=speed,
+        distance_m=distance,
+        marker_fill=fill,
+        marker_label=label,
+        throttle=_pedal(inputs.throttle),
+        brake=_pedal(inputs.brake),
+        delta_s=delta,
+        delta_text=format_delta(delta),
+        delta_kind=delta_kind(delta),
+    )
+
+
+def frame_signature(frame: OverlayFrame) -> tuple:
+    """Coarse enough that a 25 Hz poll does not redraw an unchanged panel."""
+    return (
+        frame.tip,
+        frame.corner_name,
+        frame.target_speed_text,
+        frame.delta_text,
+        round(frame.marker_fill, 2),
+        frame.marker_label,
+        round(frame.throttle, 2),
+        round(frame.brake, 2),
+    )
+
+
+def select_brake(corners, lap_dist_m: float, length_m: float, hold_m: float = HOLD_PAST_M):
+    """Next reference brake point, or the one just reached.
+
+    Returns (corner, metres_until_it). Metres is 0 while the car is on the
+    point and for a few metres after it. None when there is no corner.
+    """
+    if not corners or length_m <= 0:
+        return None
+    held = None
+    upcoming = None
+    for corner in corners:
+        delta = signed_delta_m(corner.brake_dist_m, lap_dist_m, length_m)
+        if -hold_m <= delta <= 0:
+            if held is None or delta > held[0]:
+                held = (delta, corner)
+        elif delta > 0:
+            if upcoming is None or delta < upcoming[0]:
+                upcoming = (delta, corner)
+    if held is not None:
+        return held[1], 0.0
+    if upcoming is not None:
+        return upcoming[1], upcoming[0]
+    corner = min(corners, key=lambda item: forward_m(lap_dist_m, item.brake_dist_m, length_m))
+    return corner, forward_m(lap_dist_m, corner.brake_dist_m, length_m)
+
+
+def _lap_clock(samples, sample) -> tuple[float | None, float | None]:
+    """Elapsed seconds and the distance where this lap's samples began.
+
+    A lap joined in the middle has no honest delta, so the clock stays off
+    until the trace includes the start line.
+    """
+    if sample is None or not samples:
+        return None, None
+    start = samples[0]
+    if start.lap_dist_m > 80:
+        return None, None
+    elapsed = sample.t - start.t
+    if elapsed < 0:
+        return None, None
+    if sample.lap_dist_m + 1 < start.lap_dist_m:
+        return None, None
+    return elapsed, start.lap_dist_m
+
+
+def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
+    """Read the session once. Call this from the paint step, not from feed()."""
+    last_tip = session.last_tip or ""
+    age = None
+    if sample is not None and last_tip:
+        age = sample.t - session.last_tip_t
+    unit = settings.speed_unit if settings.speed_unit in ("km/h", "mph") else "km/h"
+    if sample is None or sample.track_length_m <= 100 or not session.corners:
+        return OverlayInputs(
+            last_tip=last_tip,
+            last_tip_age_s=age,
+            throttle=0.0 if sample is None else sample.throttle,
+            brake=0.0 if sample is None else sample.brake,
+            speed_unit=unit,
+        )
+    picked = select_brake(session.corners, sample.lap_dist_m, sample.track_length_m)
+    if picked is None:
+        return OverlayInputs(
+            last_tip=last_tip,
+            last_tip_age_s=age,
+            throttle=sample.throttle,
+            brake=sample.brake,
+            speed_unit=unit,
+        )
+    corner, distance = picked
+    plan = session.plan.get(corner.index) if session.plan else None
+    phrase = plan.phrase if plan is not None else ""
+    lap_elapsed, start_dist = _lap_clock(session.builder.samples, sample)
+    reference_elapsed = None
+    ref = session.reference
+    if (
+        lap_elapsed is not None
+        and start_dist is not None
+        and cumtime
+        and isinstance(ref, LapTrace)
+    ):
+        now = elapsed_at(cumtime, sample.lap_dist_m, ref.bin_m, ref.track_length_m)
+        started = elapsed_at(cumtime, start_dist, ref.bin_m, ref.track_length_m)
+        reference_elapsed = max(0.0, now - started)
+    return OverlayInputs(
+        last_tip=last_tip,
+        last_tip_age_s=age,
+        plan_phrase=phrase,
+        corner_name=corner.name,
+        target_speed_mps=corner.min_speed_mps,
+        distance_to_brake_m=distance,
+        throttle=sample.throttle,
+        brake=sample.brake,
+        lap_elapsed_s=lap_elapsed,
+        reference_elapsed_s=reference_elapsed,
+        speed_unit=unit,
+    )

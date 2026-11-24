@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from .models import Settings
+from .overlay import clamp_opacity, clamp_position, clamp_scale, normalise_hotkey
 from .trace import BIN_M, LapTrace
 
 
@@ -61,6 +62,12 @@ class Store:
             "speed_unit",
             "call_target_speed",
             "cooldown_s",
+            "overlay_enabled",
+            "overlay_x",
+            "overlay_y",
+            "overlay_scale",
+            "overlay_opacity",
+            "overlay_hotkey",
         ):
             if name in raw:
                 setattr(settings, name, raw[name])
@@ -68,6 +75,13 @@ class Store:
             settings.verbosity = "normal"
         if settings.speed_unit not in ("km/h", "mph"):
             settings.speed_unit = "km/h"
+        if not isinstance(settings.overlay_enabled, bool):
+            settings.overlay_enabled = False
+        settings.overlay_x = clamp_position(settings.overlay_x, 80)
+        settings.overlay_y = clamp_position(settings.overlay_y, 80)
+        settings.overlay_scale = clamp_scale(settings.overlay_scale)
+        settings.overlay_opacity = clamp_opacity(settings.overlay_opacity)
+        settings.overlay_hotkey = normalise_hotkey(settings.overlay_hotkey)
         return settings
 
     def save_settings(self, settings: Settings) -> None:
@@ -83,6 +97,12 @@ class Store:
                 "speed_unit": settings.speed_unit,
                 "call_target_speed": settings.call_target_speed,
                 "cooldown_s": settings.cooldown_s,
+                "overlay_enabled": bool(settings.overlay_enabled),
+                "overlay_x": int(settings.overlay_x),
+                "overlay_y": int(settings.overlay_y),
+                "overlay_scale": float(settings.overlay_scale),
+                "overlay_opacity": float(settings.overlay_opacity),
+                "overlay_hotkey": settings.overlay_hotkey,
             },
         )
 

@@ -91,6 +91,14 @@ class Settings:
     speed_unit: str = "km/h"
     call_target_speed: bool = False
     cooldown_s: float = 6.0
+    # Track overlay. Off until the driver turns it on. A normal always-on-top
+    # window: no game hook, no injected DLL.
+    overlay_enabled: bool = False
+    overlay_x: int = 80
+    overlay_y: int = 80
+    overlay_scale: float = 1.0
+    overlay_opacity: float = 0.88
+    overlay_hotkey: str = "F8"
 
     def speak_loss_threshold(self) -> float:
         if self.verbosity == "quiet":

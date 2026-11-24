@@ -48,7 +48,7 @@ You need 64-bit Windows and Le Mans Ultimate from Steam. The coach is a single `
 4. Start **LMUVoiceCoach.exe**. Leave the window open. Coaching is already running.
 5. Start Le Mans Ultimate and drive out of the pits.
 
-The window shows speed, gear, throttle, brake, the last thing it said, and the three corners that cost the most this session. **Stop** pauses coaching. **Mute** keeps score but stays quiet. **Demo** plays a fake session with no game. **Beginner demo** plays one bad stop.
+The window shows speed, gear, throttle, brake, the last thing it said, and the three corners that cost the most this session. **Stop** pauses coaching. **Mute** keeps score but stays quiet. **Demo** plays a fake session with no game. **Beginner demo** plays one bad stop. The track overlay is off until you turn it on. See [Track overlay](#track-overlay).
 
 Notes are saved under `%APPDATA%\LMUVoiceCoach\`:
 
@@ -58,6 +58,37 @@ Notes are saved under `%APPDATA%\LMUVoiceCoach\`:
 - `sessions\<date>\summary.txt` and a small corner map SVG (amber is the reference, green is you)
 
 Speed can be shown and spoken in km/h or mph. The target-speed callout uses the minimum speed from your best lap through that corner, not a textbook number.
+
+## Track overlay
+
+The overlay is a second window: borderless, always on top, and see-through. It is off until you tick **Track overlay** or press **F8**. The key can be any function key from F1 to F12, and that choice is saved with the position, size, and opacity.
+
+It is an ordinary window. It does not inject a DLL, hook DirectX, or write into the game. Le Mans Ultimate's anti-cheat sees it the same way it sees any other program on the desktop. It can only sit over the game when the game is not in exclusive fullscreen.
+
+### Borderless mode in Le Mans Ultimate
+
+1. Open **Settings → Graphics**.
+2. Set **Display Mode** to **Borderless**. Apply it. The game may ask you to restart the session.
+3. Leave **Fullscreen** off. Exclusive fullscreen draws over every other window, so the overlay cannot appear on top of it. Ordinary **Windowed** also works if you would rather see the desktop.
+
+### Turn the overlay on
+
+1. Start the coach, then the game in borderless mode.
+2. Tick **Track overlay**, or press **F8** while the coach is running. On Windows that key works even when the game is the window in front. The same key hides it again.
+3. Tick **Move overlay**. Drag the panel where you want it. Scroll on it, or use **Size**, to scale it. **Opacity** fades the whole panel. Untick **Move overlay** when you are done.
+4. While **Move overlay** is off, clicks pass through the panel to the game. That click-through behaviour is the Windows build. Dragging only works while **Move overlay** is ticked, because a click-through window cannot be grabbed.
+
+The panel shows:
+
+- the tip the voice is saying, or the next corner line once the previous sentence has finished (the same words, not a second opinion)
+- the target minimum speed for the braking point you are approaching
+- a bar that fills as you reach that reference brake point, with the metres left
+- your throttle and brake
+- the live gap to your best lap at this point on the track (`+0.32` means you are slower)
+
+Position, size, opacity, and the hotkey are written to `%APPDATA%\LMUVoiceCoach\settings.json`. The overlay stays off after a restart until you turn it on again. **Move overlay** is not saved; it starts locked so the panel does not steal clicks.
+
+The picture updates about 25 times a second, and the window redraws only when a number on it changes. Building that picture is skipped entirely while the overlay is off, so the 20 Hz coaching loop is unchanged until you enable it.
 
 ## Turn on live data
 
@@ -186,7 +217,7 @@ Use the official Python 3.12 installer from python.org so Tk and the Windows voi
 
 ## How light it tries to be
 
-The live loop sleeps so it wakes about 20 times a second. Each wake copies one car out of the map (a few kilobytes), not the whole field. `LMU_Data` itself is about 320 KB.
+The live loop sleeps so it wakes about 20 times a second. Each wake copies one car out of the map (a few kilobytes), not the whole field. `LMU_Data` itself is about 320 KB. The overlay, when it is on, reads a small snapshot from that loop and draws on its own 25 Hz timer. It does not add a second pass over the lap, and it does not run at all while it is off.
 
 The process is a Python runtime plus a small Tk window. On a normal PC that is well under the 200 MB goal, but the one-file exe unpacks on launch and the first start is the heavy moment. Check Task Manager on your i5-14400F the first time you run it next to the game. If the coach is costing you frame rate, that is a bug; it should be a flat sliver of CPU, not a spike while you are in a corner.
 

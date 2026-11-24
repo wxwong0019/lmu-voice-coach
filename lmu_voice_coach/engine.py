@@ -9,9 +9,11 @@ from dataclasses import dataclass, field
 from .coach import CoachSession
 from .maps import write_corner_svg
 from .models import Cue, Settings, display_speed
+from .overlay import OverlayInputs, cumulative_time, gather_overlay
 from .replay import ReplayClock, beginner_samples, demo_samples
 from .store import Store
 from .telemetry import FAILED_TO_INIT, LiveSource
+from .trace import LapTrace
 
 
 @dataclass
@@ -38,6 +40,7 @@ class Snapshot:
     muted: bool = False
     replay: bool = False
     summary_path: str = ""
+    overlay: OverlayInputs = field(default_factory=OverlayInputs)
 
 
 def _gear_label(gear: int) -> str:
@@ -63,6 +66,8 @@ class Engine:
         self._loaded_key = ""
         self._saved_laps = -1
         self._last_status = ""
+        self._cum_id: int | None = None
+        self._cum: list[float] | None = None
         self.session_dir = store.sessions / time.strftime("%Y%m%d_%H%M%S")
 
     def start(self) -> None:
@@ -227,6 +232,9 @@ class Engine:
                 snap.car = sample.car
                 snap.lap = sample.lap_number
                 snap.replay = self._replay is not None
+                # Skipped while the overlay is off, so the 20 Hz loop stays as it was.
+                if self.settings.overlay_enabled:
+                    snap.overlay = gather_overlay(self.session, sample, self.settings, self._reference_cumtime())
 
     def _paint_idle(self) -> None:
         with self._lock:
@@ -259,7 +267,25 @@ class Engine:
                 muted=snap.muted,
                 replay=snap.replay,
                 summary_path=snap.summary_path,
+                overlay=snap.overlay,
             )
+
+    def copy_overlay(self) -> OverlayInputs:
+        """The overlay polls this on its own timer. It does not copy the map."""
+        with self._lock:
+            return self.snapshot.overlay
+
+    def _reference_cumtime(self) -> list[float] | None:
+        ref = self.session.reference
+        if not isinstance(ref, LapTrace):
+            self._cum_id = None
+            self._cum = None
+            return None
+        identity = id(ref)
+        if identity != self._cum_id or self._cum is None:
+            self._cum_id = identity
+            self._cum = cumulative_time(ref)
+        return self._cum
 
     def _log(self, text: str) -> None:
         try:
