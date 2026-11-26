@@ -1,5 +1,6 @@
 """Voice fallback reporting and the shared-memory diagnostics panel."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -190,6 +191,6 @@ def test_map_attempt_log_is_throttled(monkeypatch):
     assert "Windows error 2 (FILE_NOT_FOUND)" in lines[0]
     assert "REST 6397=no" in lines[0]
     assert source.consume_log_lines() == []
-    source._last_attempt_logged = 0.0
+    source._last_attempt_logged = time.monotonic() - 31.0
     source._queue_attempt_log()
     assert len(source.consume_log_lines()) == 1
