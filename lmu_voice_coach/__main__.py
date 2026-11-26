@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replay", type=Path, help="Replay a recorded telemetry JSON file.")
     parser.add_argument("--text-only", action="store_true", help="Print tips. Do not open the window.")
     parser.add_argument("--test-voice", action="store_true", help="Speak one line and print which voice backend worked.")
+    parser.add_argument("--read-map", action="store_true", help="Read LMU_Data once and print the car speed.")
     parser.add_argument("--version", action="version", version=f"LMU Voice Coach {__version__}")
     args = parser.parse_args(argv)
 
@@ -63,6 +64,19 @@ def main(argv: list[str] | None = None) -> int:
         from .speech import run_voice_check
 
         return run_voice_check()
+
+    if args.read_map:
+        from .telemetry import LiveSource
+
+        source = LiveSource()
+        try:
+            result = source.poll()
+        finally:
+            source.close()
+        speed = result.sample.speed_mps if result.sample is not None else 0.0
+        print(f"speed={speed:.3f}")
+        print(result.detail)
+        return 0 if result.sample is not None and speed > 0 else 1
 
     # --text-only prints and exits. Anything else opens the window, including
     # --demo, --demo-beginner and --replay so a file can play in the GUI.

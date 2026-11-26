@@ -76,6 +76,8 @@ class Engine:
         self._demo_total = 0
         self._demo_fed = 0
         self._demo_logged = 0.0
+        self._loop_error = ""
+        self._loop_error_at = 0.0
         self.session_dir = store.sessions / time.strftime("%Y%m%d_%H%M%S")
 
     def start(self) -> None:
@@ -141,7 +143,12 @@ class Engine:
             try:
                 self._tick()
             except Exception:
-                self._log("live connection loop failed:\n" + traceback.format_exc())
+                tb = traceback.format_exc()
+                now = time.monotonic()
+                if tb != self._loop_error or now - self._loop_error_at >= 30.0:
+                    self._loop_error = tb
+                    self._loop_error_at = now
+                    self._log("live connection loop failed:\n" + tb)
             elapsed = time.perf_counter() - started
             if self._stop.wait(max(0.0, 0.05 - elapsed)):
                 break

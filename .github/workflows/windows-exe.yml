@@ -43,6 +43,28 @@ jobs:
           $exe = Join-Path $dest "LMUVoiceCoach.exe"
           powershell -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -Exe $exe -Arguments "--version"
           powershell -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -Exe $exe -Arguments "--test-voice" -Require "speech backend: (comtypes|pywin32|powershell)"
+          $env:PYTHONPATH = (Get-Location).Path
+          $holdOut = Join-Path $env:RUNNER_TEMP "hold-lmu.out"
+          $holdErr = Join-Path $env:RUNNER_TEMP "hold-lmu.err"
+          $holder = Start-Process -FilePath python -ArgumentList "scripts/hold_lmu_mapping.py" -PassThru -NoNewWindow -RedirectStandardOutput $holdOut -RedirectStandardError $holdErr
+          $ready = $false
+          foreach ($i in 1..50) {
+            if (Test-Path $holdOut) {
+              $text = Get-Content -Raw -ErrorAction SilentlyContinue $holdOut
+              if ($text -match "LMU_Data ready") { $ready = $true; break }
+            }
+            Start-Sleep -Milliseconds 200
+          }
+          if (-not $ready) {
+            Write-Host "holder stdout:"; if (Test-Path $holdOut) { Get-Content $holdOut }
+            Write-Host "holder stderr:"; if (Test-Path $holdErr) { Get-Content $holdErr }
+            throw "LMU_Data mapping was not created"
+          }
+          try {
+            powershell -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -Exe $exe -Arguments "--read-map" -Require "speed=(?!0\.000)\d"
+          } finally {
+            if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: LMUVoiceCoach-windows

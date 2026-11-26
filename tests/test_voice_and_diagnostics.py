@@ -51,9 +51,9 @@ def test_diagnostics_tell_the_user_when_the_game_is_up_but_the_map_is_not():
     assert "Elevated: no" in text
     assert "Windows error 2 (FILE_NOT_FOUND)" in text
     assert "Windows error 5 (ACCESS_DENIED)" in text
-    assert "Enable Plugins" in text
     assert "Enabled=0" in text
-    assert "no driving map is open" in text
+    assert "not open yet" in text
+    assert "are normal" in text
 
 
 def test_update_counters_round_trip_a_zero_map():

@@ -1,10 +1,15 @@
 import ctypes
+import mmap
+import os
+import sys
+import tempfile
 from pathlib import Path
 
 from lmu_voice_coach.lmu_layout import LMUObjectOut, LMUVehicleTelemetry
 from lmu_voice_coach.rf2_layout import RF2Scoring, RF2Telemetry
 from lmu_voice_coach.telemetry import (
     LMU_SIZE,
+    driving_lmu_bytes,
     parse_lmu_buffer,
     parse_rf2_buffers,
 )
@@ -12,6 +17,89 @@ from lmu_voice_coach.telemetry import (
 
 def _blob(struct) -> bytes:
     return ctypes.string_at(ctypes.addressof(struct), ctypes.sizeof(struct))
+
+
+def test_parse_lmu_buffer_reads_a_memoryview_of_the_real_map_size():
+    """ctypes arrays export format '<B', which memoryview cannot index."""
+    payload = driving_lmu_bytes()
+    assert len(payload) == 324820
+    array = (ctypes.c_ubyte * LMU_SIZE).from_buffer_copy(payload)
+    view = memoryview(array)
+    assert "<B" in view.format or view.format == "B"
+    result = parse_lmu_buffer(view)
+    assert result.sample is not None
+    assert result.sample.speed_mps > 0
+
+    fd, path = tempfile.mkstemp()
+    try:
+        os.write(fd, payload)
+        os.close(fd)
+        fd = -1
+        with open(path, "r+b") as handle:
+            mapped = mmap.mmap(handle.fileno(), LMU_SIZE)
+            try:
+                mapped_view = memoryview(mapped)
+                parsed = parse_lmu_buffer(mapped_view)
+                assert parsed.sample is not None
+                assert parsed.sample.speed_mps == result.sample.speed_mps
+                del mapped_view
+            finally:
+                mapped.close()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.unlink(path)
+
+
+def test_named_lmu_data_mapping_parses_on_windows():
+    if sys.platform != "win32":
+        return
+    payload = driving_lmu_bytes()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileMappingW.argtypes = (
+        ctypes.wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_wchar_p,
+    )
+    kernel32.CreateFileMappingW.restype = ctypes.c_void_p
+    kernel32.MapViewOfFile.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+    )
+    kernel32.MapViewOfFile.restype = ctypes.c_void_p
+    kernel32.UnmapViewOfFile.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    handle = kernel32.CreateFileMappingW(
+        ctypes.wintypes.HANDLE(-1),
+        None,
+        0x04,
+        0,
+        LMU_SIZE,
+        "LMU_Data",
+    )
+    assert handle, ctypes.get_last_error()
+    view = kernel32.MapViewOfFile(handle, 0x0002, 0, 0, LMU_SIZE)
+    assert view, ctypes.get_last_error()
+    try:
+        ctypes.memmove(view, payload, LMU_SIZE)
+        from lmu_voice_coach.telemetry import LiveSource
+
+        source = LiveSource()
+        try:
+            read = source.poll()
+        finally:
+            source.close()
+        assert read.sample is not None
+        assert read.sample.speed_mps > 0
+    finally:
+        kernel32.UnmapViewOfFile(view)
+        kernel32.CloseHandle(handle)
 
 
 def test_lmu_layout_size_matches_the_published_mapping():

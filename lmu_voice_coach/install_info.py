@@ -74,7 +74,7 @@ def describe_plugin_file(path: Path | None) -> str:
     except (OSError, json.JSONDecodeError) as exc:
         return f"CustomPluginVariables.json: unreadable ({exc})"
     if not isinstance(data, dict) or not data:
-        return f"CustomPluginVariables.json: empty ({path})"
+        return f"CustomPluginVariables.json: empty ({path}). That is normal; LMU_Data needs no plugin."
     parts = []
     for key, value in data.items():
         if isinstance(value, dict):

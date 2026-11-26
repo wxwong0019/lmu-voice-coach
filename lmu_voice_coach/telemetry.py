@@ -11,9 +11,11 @@ import ctypes
 import json
 import math
 import os
+import struct
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,12 +69,51 @@ def cstr(raw) -> str:
     return data.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
 
 
+def _as_bytes(buf: bytes | memoryview) -> bytes:
+    """Copy a shared-memory view to plain bytes.
+
+    A ctypes ``c_ubyte`` array exports memoryview format ``<B``. Indexing that
+    view raises ``NotImplementedError: memoryview: unsupported format <B``.
+    A slice copy, or ``ctypes.string_at``, does not.
+    """
+    if isinstance(buf, bytes):
+        return buf
+    size = len(buf)
+    try:
+        copied = bytes(buf[:size])
+    except (NotImplementedError, BufferError, TypeError, ValueError):
+        copied = b""
+    if len(copied) == size:
+        return copied
+    owner = getattr(buf, "obj", None)
+    if owner is not None:
+        try:
+            return ctypes.string_at(ctypes.addressof(owner), size)
+        except (TypeError, ValueError):
+            pass
+    if copied:
+        return copied
+    raise ValueError("could not copy the shared-memory view")
+
+
+def _u8(buf: bytes, offset: int) -> int:
+    return struct.unpack_from("<B", buf, offset)[0]
+
+
+def _i32(buf: bytes, offset: int) -> int:
+    return struct.unpack_from("<i", buf, offset)[0]
+
+
+def _u32(buf: bytes, offset: int) -> int:
+    return struct.unpack_from("<I", buf, offset)[0]
+
+
 def _struct_at(buf: bytes | memoryview, offset: int, cls):
     size = ctypes.sizeof(cls)
-    chunk = bytes(buf[offset : offset + size])
-    if len(chunk) < size:
+    raw = buf if isinstance(buf, bytes) else _as_bytes(buf)
+    if offset < 0 or offset + size > len(raw):
         raise ValueError("buffer is shorter than the struct")
-    return cls.from_buffer_copy(chunk)
+    return cls.from_buffer_copy(raw[offset : offset + size])
 
 
 def _speed(vx: float, vy: float, vz: float) -> float:
@@ -134,19 +175,19 @@ def layout_smaller_message(actual: int, expected: int = LMU_SIZE) -> str:
 
 
 def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
-    if len(buf) < LMU_SIZE:
-        return LiveRead(False, LMU_NAME, layout_smaller_message(len(buf)), None, False)
+    raw = _as_bytes(buf)
+    if len(raw) < LMU_SIZE:
+        return LiveRead(False, LMU_NAME, layout_smaller_message(len(raw)), None, False)
     tel_off = LMUObjectOut.telemetry.offset
-    active = buf[tel_off + LMUTelemetryData.activeVehicles.offset]
-    index = buf[tel_off + LMUTelemetryData.playerVehicleIdx.offset]
-    has_car = buf[tel_off + LMUTelemetryData.playerHasVehicle.offset]
-    info = _struct_at(buf, LMUObjectOut.scoring.offset, LMUScoringInfo)
+    active = _u8(raw, tel_off + LMUTelemetryData.activeVehicles.offset)
+    index = _u8(raw, tel_off + LMUTelemetryData.playerVehicleIdx.offset)
+    has_car = _u8(raw, tel_off + LMUTelemetryData.playerHasVehicle.offset)
+    info = _struct_at(raw, LMUObjectOut.scoring.offset, LMUScoringInfo)
     generic_off = LMUObjectOut.generic.offset
-    # gameVersion sits right after the event block. Read it as a little-endian int
-    # without copying the whole generic struct.
+    # gameVersion sits right after the event block.
     from .lmu_layout import LMUGeneric
 
-    version = int.from_bytes(bytes(buf[generic_off + LMUGeneric.gameVersion.offset :][:4]), "little", signed=True)
+    version = _i32(raw, generic_off + LMUGeneric.gameVersion.offset)
     in_realtime = bool(info.mInRealtime)
     detail = f"LMU_Data, game version {version}"
     num_vehicles = int(info.mNumVehicles)
@@ -154,8 +195,8 @@ def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
     if num_vehicles <= 0 or not has_car or index >= 104:
         return LiveRead(True, LMU_NAME, detail + ". Waiting for a car.", None, in_realtime)
     veh_off = tel_off + LMUTelemetryData.telemInfo.offset + index * ctypes.sizeof(LMUVehicleTelemetry)
-    vehicle = _struct_at(buf, veh_off, LMUVehicleTelemetry)
-    scoring = _find_lmu_scoring(buf, int(vehicle.mID), num_vehicles, index)
+    vehicle = _struct_at(raw, veh_off, LMUVehicleTelemetry)
+    scoring = _find_lmu_scoring(raw, int(vehicle.mID), num_vehicles, index)
     sample = _sample_from_parts(
         t=float(vehicle.mElapsedTime),
         dist=float(scoring.mLapDist) if scoring is not None else 0.0,
@@ -224,6 +265,8 @@ def _find_lmu_scoring(buf, vehicle_id: int, num_vehicles: int, fallback_index: i
 
 
 def parse_rf2_buffers(telemetry: bytes | memoryview, scoring: bytes | memoryview) -> LiveRead:
+    telemetry = _as_bytes(telemetry)
+    scoring = _as_bytes(scoring)
     if len(telemetry) < 16 or len(scoring) < 16:
         return LiveRead(False, "rF2 plugin", "Shared memory buffers are too small.", None, False)
     if len(telemetry) < RF2_TELEMETRY_SIZE or len(scoring) < RF2_SCORING_SIZE:
@@ -234,13 +277,13 @@ def parse_rf2_buffers(telemetry: bytes | memoryview, scoring: bytes | memoryview
             None,
             False,
         )
-    tel_begin = int.from_bytes(bytes(telemetry[0:4]), "little")
-    tel_end = int.from_bytes(bytes(telemetry[4:8]), "little")
-    sc_begin = int.from_bytes(bytes(scoring[0:4]), "little")
-    sc_end = int.from_bytes(bytes(scoring[4:8]), "little")
+    tel_begin = _u32(telemetry, 0)
+    tel_end = _u32(telemetry, 4)
+    sc_begin = _u32(scoring, 0)
+    sc_end = _u32(scoring, 4)
     if tel_begin != tel_end or sc_begin != sc_end:
         return LiveRead(True, "rF2 plugin", "Plugin is writing a frame. Skipped.", None, True)
-    num_tel = int.from_bytes(bytes(telemetry[12:16]), "little", signed=True)
+    num_tel = _i32(telemetry, 12)
     info_off = RF2Scoring.mScoringInfo.offset
     from .rf2_layout import RF2ScoringInfo
 
@@ -287,7 +330,7 @@ def parse_rf2_buffers(telemetry: bytes | memoryview, scoring: bytes | memoryview
     if not _plausible(sample):
         return LiveRead(True, "rF2 plugin", "Plugin frame skipped. The numbers look wrong.", None, True)
     # Re-check the version words so a torn copy is dropped.
-    if int.from_bytes(bytes(telemetry[0:4]), "little") != tel_begin:
+    if _u32(telemetry, 0) != tel_begin:
         return LiveRead(True, "rF2 plugin", "Plugin is writing a frame. Skipped.", None, True)
     return LiveRead(True, "rF2 plugin", "Reading the shared-memory plugin.", sample, True)
 
@@ -644,11 +687,11 @@ def format_diagnostics(
         lines.append("  (not probed yet)")
     for name, state, size, win_error in attempts:
         lines.append("  " + format_map_attempt(name, state, size, win_error))
-    if rest and not any(state == "ok" for _name, state, _size, _error in attempts):
+    if not any(state == "ok" for _name, state, _size, _error in attempts):
         lines.append(
-            "The game is running but no driving map is open. "
-            "Turn on Settings, Gameplay, Enable Plugins, then fully quit and relaunch Le Mans Ultimate. "
-            "LMU_Data needs no extra DLL. A plugin DLL also needs \" Enabled\": 1 in CustomPluginVariables.json."
+            "LMU_Data is not open yet. Windows error 2 means the game has not created the map; "
+            "it appears once the car is on track. REST port 6397 being closed, and an empty "
+            "CustomPluginVariables.json, are normal and are not why the map is missing."
         )
     if any(error == 5 for _name, _state, _size, error in attempts):
         lines.append(
@@ -817,6 +860,8 @@ class LiveSource:
         self._rest_rows: list | None = None
         self._rest_prev: tuple[float, float] | None = None
         self._rest_cached: Sample | None = None
+        self._parse_error_at = 0.0
+        self._parse_error_text = ""
 
     def close(self) -> None:
         for mapping in (self._lmu, self._tel, self._score):
@@ -840,9 +885,12 @@ class LiveSource:
         if self._kind == "short":
             result = LiveRead(False, LMU_NAME, self._short_detail, None, False)
         elif self._kind == "lmu" and self._lmu is not None:
-            result = parse_lmu_buffer(self._lmu.data)
+            result = self._parse_guard(lambda: parse_lmu_buffer(self._lmu.data), LMU_NAME)
         elif self._kind == "rf2" and self._tel is not None and self._score is not None:
-            result = parse_rf2_buffers(self._tel.data, self._score.data)
+            result = self._parse_guard(
+                lambda: parse_rf2_buffers(self._tel.data, self._score.data),
+                "rF2 plugin",
+            )
         else:
             result = self._disconnected(now, stop)
         if result.sample is None and result.connected and "wrong" in result.detail:
@@ -859,6 +907,19 @@ class LiveSource:
         if self._plugin_note and result.connected:
             result.detail = result.detail + " " + self._plugin_note
         return result
+
+    def _parse_guard(self, read, source: str) -> LiveRead:
+        """A bad frame is logged at most twice a minute. The mapping stays open."""
+        try:
+            return read()
+        except Exception:
+            tb = traceback.format_exc()
+            now = time.monotonic()
+            if tb != self._parse_error_text or now - self._parse_error_at >= 30.0:
+                self._parse_error_text = tb
+                self._parse_error_at = now
+                self._log_lines.append(f"parse failed ({source}):\n{tb}")
+            return LiveRead(True, source, f"{source} is open but this frame could not be read. Retrying.", None, False)
 
     def consume_log_lines(self) -> list[str]:
         lines = self._log_lines
@@ -1030,13 +1091,14 @@ class LiveSource:
                     False,
                 )
             detail = (
-                FAILED_TO_INIT
-                + " The game is running (port 6397 answers) but no driving map is open. "
-                + "Turn on Settings, Gameplay, Enable Plugins, then fully quit and relaunch Le Mans Ultimate. "
-                + "LMU_Data needs no extra DLL."
+                "LMU_Data is not open yet. Port 6397 answered, and the driving map still appears on track. "
+                "An empty CustomPluginVariables.json is normal."
             )
         else:
-            detail = FAILED_TO_INIT + " No shared-memory map is open yet."
+            detail = (
+                "Waiting for LMU_Data. The map is created when the car is on track "
+                "(Windows error 2 until then). REST 6397 being off and an empty plugin file are normal."
+            )
         if any(error == 5 for _name, _state, _size, error in self._attempts):
             detail += " Windows error 5 (ACCESS_DENIED): do not run the coach as administrator unless the game is too."
         return LiveRead(False, "", detail, None, False)
@@ -1067,9 +1129,40 @@ def read_lmu_counters(buf: bytes | memoryview) -> tuple[int, int, int]:
     """Game version plus the scoring and telemetry update counters from LMU_Data."""
     from .lmu_layout import LMUEvent, LMUGeneric
 
+    raw = _as_bytes(buf)
     base = LMUObjectOut.generic.offset
-    version = int.from_bytes(bytes(buf[base + LMUGeneric.gameVersion.offset :][:4]), "little", signed=True)
+    version = _i32(raw, base + LMUGeneric.gameVersion.offset)
     events = base + LMUGeneric.events.offset
-    scoring = int.from_bytes(bytes(buf[events + LMUEvent.SME_UPDATE_SCORING.offset :][:4]), "little")
-    telemetry = int.from_bytes(bytes(buf[events + LMUEvent.SME_UPDATE_TELEMETRY.offset :][:4]), "little")
+    scoring = _u32(raw, events + LMUEvent.SME_UPDATE_SCORING.offset)
+    telemetry = _u32(raw, events + LMUEvent.SME_UPDATE_TELEMETRY.offset)
     return version, scoring, telemetry
+
+
+def driving_lmu_bytes() -> bytes:
+    """A full-size LMU_Data image with one car moving at 36 m/s. Used by tests."""
+    data = LMUObjectOut()
+    data.generic.gameVersion = 1300
+    data.telemetry.activeVehicles = 1
+    data.telemetry.playerHasVehicle = True
+    data.telemetry.playerVehicleIdx = 0
+    vehicle = data.telemetry.telemInfo[0]
+    vehicle.mID = 7
+    vehicle.mElapsedTime = 12.0
+    vehicle.mLapNumber = 1
+    vehicle.mVehicleName = b"Oreca 07"
+    vehicle.mTrackName = b"Spa"
+    vehicle.mLocalVel.z = 36.0
+    vehicle.mGear = 4
+    vehicle.mEngineRPM = 7000
+    vehicle.mUnfilteredThrottle = 0.5
+    info = data.scoring.scoringInfo
+    info.mTrackName = b"Spa"
+    info.mLapDist = 7004.0
+    info.mNumVehicles = 1
+    info.mInRealtime = True
+    scoring = data.scoring.vehScoringInfo[0]
+    scoring.mID = 7
+    scoring.mLapDist = 400.0
+    scoring.mIsPlayer = True
+    scoring.mCountLapFlag = 2
+    return ctypes.string_at(ctypes.addressof(data), ctypes.sizeof(data))

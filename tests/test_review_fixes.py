@@ -282,7 +282,8 @@ def test_live_source_missing_and_short_map(monkeypatch):
     result = missing.poll()
     assert result.connected is False
     assert result.sample is None
-    assert "Failed to initialize" in result.detail
+    assert "Waiting for LMU_Data" in result.detail
+    assert "normal" in result.detail
     missing.close()
 
     def short(_name, _expected):
@@ -315,6 +316,24 @@ def test_stop_unmaps_only_after_the_poll_thread_exits(tmp_path: Path):
     engine.start()
     engine.stop()
     assert seen["alive"] is False
+
+
+def test_a_parse_error_does_not_stop_the_loop(tmp_path: Path):
+    engine = Engine(Store(tmp_path), Settings(), LogSpeaker())
+    calls = {"n": 0}
+
+    def boom(_stop=None):
+        calls["n"] += 1
+        raise NotImplementedError("memoryview: unsupported format <B")
+
+    engine.source.poll = boom
+    engine.start()
+    time.sleep(0.35)
+    engine.stop()
+    text = (tmp_path / "coach.log").read_text(encoding="utf-8")
+    assert calls["n"] >= 3
+    assert text.count("live connection loop failed") == 1
+    assert "unsupported format <B" in text
 
 
 def test_play_demo_and_stop_are_safe(tmp_path: Path):
