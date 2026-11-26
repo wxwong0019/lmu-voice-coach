@@ -854,7 +854,7 @@ class LiveSource:
             probe = probe_named_mapping(name, LMU_SIZE)
             self._record(name, probe)
             if probe.state != "ok" and sys.platform == "win32":
-                ansi = probe_named_mapping(name, LMU_SIZE, wide=False)
+                ansi = _probe_windows(name, LMU_SIZE, wide=False)
                 self._record(f"{name} (OpenFileMappingA)", ansi)
                 if ansi.state == "ok":
                     probe = ansi
