@@ -1,4 +1,5 @@
 import ctypes
+import ctypes.wintypes
 import mmap
 import os
 import sys
