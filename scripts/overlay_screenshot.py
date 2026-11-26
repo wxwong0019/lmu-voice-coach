@@ -13,6 +13,8 @@ MAGENTA = "#ff00aa"
 
 
 def main() -> int:
+    root_dir = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root_dir))
     import tkinter as tk
 
     from PIL import ImageGrab
