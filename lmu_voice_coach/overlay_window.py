@@ -258,6 +258,7 @@ class OverlayWindow:
         canvas.itemconfigure(self._ids["next"], text=nxt or getattr(inputs, "bar_label", ""), font=("Segoe UI", small))
         canvas.coords(self._ids["move"], width - margin, height - margin)
         canvas.itemconfigure(self._ids["move"], text="drag · scroll" if self._adjust else "", font=("Segoe UI", small))
+        _clip_to_card(self.win, margin, width, height)
         state = (getattr(inputs, "phase", ""), headline, hint)
         if state != self._logged_draw:
             self._logged_draw = state
@@ -413,8 +414,31 @@ def _dpi(widget: tk.Misc) -> int:
         return 96
 
 
+def _clip_to_card(widget: tk.Misc, margin: int, width: int, height: int) -> None:
+    """Drop the color-key margin from the window so the game shows through even when layered color-key fails."""
+    if os.name != "nt":
+        return
+    try:
+        hwnd = _root_hwnd(widget)
+        gdi = ctypes.windll.gdi32
+        user32 = ctypes.windll.user32
+        gdi.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        gdi.CreateRectRgn.restype = ctypes.c_void_p
+        user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+        user32.SetWindowRgn.restype = ctypes.c_int
+        region = gdi.CreateRectRgn(int(margin), int(margin), int(width - margin), int(height - margin))
+        if region:
+            user32.SetWindowRgn(hwnd, region, True)
+    except (OSError, AttributeError, tk.TclError, ValueError):
+        return
+
+
 def _apply_layered(widget: tk.Misc, opacity: float, click_through: bool) -> None:
     """Color-key the margins and keep the HUD opaque. Tk's -transparentcolor was not reaching the top-level HWND."""
+    try:
+        widget.attributes("-transparentcolor", KEY)
+    except tk.TclError:
+        pass
     if os.name != "nt":
         try:
             widget.attributes("-alpha", opacity)

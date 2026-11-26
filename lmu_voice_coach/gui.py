@@ -106,6 +106,8 @@ class CoachApp:
         tk.Button(buttons, text="Beginner demo", command=lambda: self.engine.play_demo("beginner", 8), bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
         tk.Button(buttons, text="Test voice", command=self._test_voice, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left")
         tk.Button(buttons, text="Open log folder", command=self._open_log, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
+        tk.Button(buttons, text="Import reference lap", command=self._import_lap, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
+        tk.Button(buttons, text="Export my best", command=self._export_lap, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left")
 
         opts = tk.Frame(outer, bg=BG)
         opts.pack(fill="x", pady=(4, 4))
@@ -116,6 +118,17 @@ class CoachApp:
                 opts, text=value, variable=self.verbosity, value=value, command=self._apply_settings,
                 bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
             ).grid(row=0, column=column, sticky="w")
+
+        tk.Label(opts, text="Reference", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=2, column=0, sticky="w")
+        self.reference_mode = tk.StringVar(value="pro" if self.engine.settings.reference_mode == "pro" else "best")
+        tk.Radiobutton(
+            opts, text="Pro", variable=self.reference_mode, value="pro", command=self._apply_reference,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        ).grid(row=2, column=1, sticky="w")
+        tk.Radiobutton(
+            opts, text="My best", variable=self.reference_mode, value="best", command=self._apply_reference,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        ).grid(row=2, column=2, sticky="w")
 
         tk.Label(opts, text="Speed unit", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w")
         self.unit_var = tk.StringVar(value=self.engine.settings.speed_unit)
@@ -129,7 +142,7 @@ class CoachApp:
         tk.Checkbutton(
             opts, text="Call target corner speed", variable=self.call_speed, command=self._apply_settings,
             bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
         voice_row = tk.Frame(outer, bg=BG)
         voice_row.pack(fill="x", pady=(2, 2))
@@ -261,6 +274,45 @@ class CoachApp:
 
     def _overlay_scaled(self, scale: float) -> None:
         self.overlay_size.set(int(round(clamp_scale(scale) * 100)))
+
+    def _apply_reference(self) -> None:
+        self.engine.use_reference(self.reference_mode.get())
+
+    def _import_lap(self) -> None:
+        from tkinter import filedialog, messagebox
+
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Import reference lap",
+            filetypes=[("Lap CSV", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            note = self.engine.import_reference_lap(path)
+        except Exception as exc:
+            messagebox.showerror("Import reference lap", str(exc), parent=self.root)
+            return
+        self.reference_mode.set("pro")
+        self.status.configure(text=note)
+
+    def _export_lap(self) -> None:
+        from tkinter import filedialog, messagebox
+
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Export my best lap",
+            defaultextension=".csv",
+            filetypes=[("Lap CSV", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            saved = self.engine.export_best_lap(path)
+        except Exception as exc:
+            messagebox.showerror("Export my best", str(exc), parent=self.root)
+            return
+        self.status.configure(text=f"Exported {saved}")
 
     def _test_voice(self) -> None:
         line = self.engine.speaker.test()

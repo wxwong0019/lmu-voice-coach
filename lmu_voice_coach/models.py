@@ -93,6 +93,7 @@ class Settings:
     cooldown_s: float = 6.0
     voice_calls: bool = True
     voice_beeps: bool = False
+    reference_mode: str = "best"  # best or pro
     # Track overlay. Off until the driver turns it on. A normal always-on-top
     # window: no game hook, no injected DLL.
     overlay_enabled: bool = False

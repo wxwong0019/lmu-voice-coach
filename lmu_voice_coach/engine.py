@@ -278,12 +278,58 @@ class Engine:
             self.session._switch_combo()
         self.session.track = track
         self.session.car = car
-        loaded = self.store.get_best(track, car)
+        pro = self.store.get_pro(track, car) if self.settings.reference_mode == "pro" else None
+        loaded = pro if pro is not None else self.store.get_best(track, car)
         if loaded is None:
             self.session.status_note = "New car or track. Learning the first laps."
             return
         trace, lap_time = loaded
         self.session.load_reference(trace, lap_time)
+        if pro is not None:
+            self.session.status_note = f"Pro reference {self.session.status_note}"
+        elif self.settings.reference_mode == "pro":
+            self.session.status_note = "No pro lap for this car. Using your best. " + self.session.status_note
+
+    def use_reference(self, mode: str) -> None:
+        self.settings.reference_mode = "pro" if mode == "pro" else "best"
+        self._loaded_key = ""
+        self.store.save_settings(self.settings)
+
+    def import_reference_lap(self, path) -> str:
+        from pathlib import Path
+
+        from .reference_lap import import_reference_file
+
+        hint = 0.0
+        track = self.session.track
+        car = self.session.car
+        if self.session.builder.samples:
+            hint = self.session.builder.samples[-1].track_length_m
+            track = track or self.session.builder.samples[-1].track
+            car = car or self.session.builder.samples[-1].car
+        trace, lap_time = import_reference_file(Path(path), hint or None, track, car)
+        self.store.save_pro(trace, lap_time)
+        self.settings.reference_mode = "pro"
+        self._loaded_key = ""
+        self._ensure_reference(trace.track, trace.car)
+        self.store.save_settings(self.settings)
+        self._log(f"imported pro reference: {trace.track} / {trace.car} {lap_time:.1f}s")
+        return f"Pro lap loaded: {trace.track} / {trace.car}"
+
+    def export_best_lap(self, path) -> str:
+        from pathlib import Path
+
+        from .reference_lap import export_reference_csv
+
+        loaded = self.store.get_best(self.session.track, self.session.car)
+        if loaded is None and self.session.reference is not None and self.session.reference_time_s:
+            loaded = (self.session.reference, self.session.reference_time_s)
+        if loaded is None:
+            raise ValueError("No best lap to export yet.")
+        trace, lap_time = loaded
+        Path(path).write_text(export_reference_csv(trace, lap_time), encoding="utf-8")
+        self._log(f"exported best lap: {path}")
+        return str(path)
 
     def _paint(self, sample, status: str, connected: bool, phrases: list[Cue]) -> None:
         with self._lock:

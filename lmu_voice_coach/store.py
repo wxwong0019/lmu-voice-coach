@@ -24,10 +24,12 @@ class Store:
         self.root = Path(root) if root is not None else default_data_dir()
         self.root.mkdir(parents=True, exist_ok=True)
         self.best_path = self.root / "best_laps.json"
+        self.pro_path = self.root / "pro_laps.json"
         self.settings_path = self.root / "settings.json"
         self.sessions = self.root / "sessions"
         self.sessions.mkdir(parents=True, exist_ok=True)
         self._best = self._read_json(self.best_path)
+        self._pro = self._read_json(self.pro_path)
 
     def key(self, track: str, car: str) -> str:
         return f"{track.strip()}|{car.strip()}"
@@ -41,6 +43,21 @@ class Store:
         except (KeyError, TypeError, ValueError):
             return None
         return trace, float(raw["lap_time_s"])
+
+    def get_pro(self, track: str, car: str) -> tuple[LapTrace, float] | None:
+        raw = self._pro.get(self.key(track, car))
+        if not raw:
+            return None
+        try:
+            trace = _trace_from_json(raw)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return trace, float(raw.get("lap_time_s") or 0.0)
+
+    def save_pro(self, trace: LapTrace, lap_time_s: float) -> None:
+        payload = _trace_to_json(trace, lap_time_s)
+        self._pro[self.key(trace.track, trace.car)] = payload
+        self._write_json(self.pro_path, self._pro)
 
     def save_best(self, trace: LapTrace, lap_time_s: float) -> None:
         payload = _trace_to_json(trace, lap_time_s)
@@ -64,6 +81,7 @@ class Store:
             "cooldown_s",
             "voice_calls",
             "voice_beeps",
+            "reference_mode",
             "overlay_enabled",
             "overlay_x",
             "overlay_y",
@@ -76,6 +94,8 @@ class Store:
                 setattr(settings, name, raw[name])
         if settings.verbosity not in ("quiet", "normal", "chatty"):
             settings.verbosity = "normal"
+        if settings.reference_mode not in ("best", "pro"):
+            settings.reference_mode = "best"
         if settings.speed_unit not in ("km/h", "mph"):
             settings.speed_unit = "km/h"
         if not isinstance(settings.overlay_enabled, bool):
@@ -108,6 +128,7 @@ class Store:
                 "cooldown_s": settings.cooldown_s,
                 "voice_calls": bool(settings.voice_calls),
                 "voice_beeps": bool(settings.voice_beeps),
+                "reference_mode": settings.reference_mode if settings.reference_mode in ("best", "pro") else "best",
                 "overlay_enabled": bool(settings.overlay_enabled),
                 "overlay_x": int(settings.overlay_x),
                 "overlay_y": int(settings.overlay_y),
