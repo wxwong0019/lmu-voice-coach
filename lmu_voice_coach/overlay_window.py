@@ -131,7 +131,10 @@ class OverlayWindow:
             "bar_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
             "bar": canvas.create_rectangle(0, 0, 10, 10, fill=AMBER, outline=""),
             "guide_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
+            "guide_ghost": canvas.create_rectangle(0, 0, 10, 10, fill="#3d4654", outline=""),
             "guide": canvas.create_rectangle(0, 0, 10, 10, fill=BRAKE, outline=""),
+            "guide_mark": canvas.create_rectangle(0, 0, 10, 10, fill=TEXT, outline=""),
+            "arrow": canvas.create_polygon(0, 0, 0, 0, 0, 0, fill=TEXT, outline=""),
             "move": canvas.create_text(0, 0, anchor="se", fill=AMBER, text=""),
         }
 
@@ -167,7 +170,10 @@ class OverlayWindow:
             getattr(inputs, "hint", ""),
             getattr(inputs, "next_line", ""),
             round(float(getattr(inputs, "bar_fill", 0.0)), 2),
-            round(float(getattr(inputs, "brake_guide", 0.0)), 2),
+            round(float(getattr(inputs, "live_brake", 0.0)), 2),
+            round(float(getattr(inputs, "target_brake", 0.0)), 2),
+            getattr(inputs, "brake_match", ""),
+            bool(getattr(inputs, "show_brake_bar", False)),
             int(getattr(inputs, "speed_mps", 0.0)),
             round(scale, 2),
             self._adjust,
@@ -245,15 +251,23 @@ class OverlayWindow:
         bar_y = margin + int(84 * s)
         bar_h = max(10, int(16 * s))
         bar_x = pad
-        bar_w = width - pad - margin
+        pedal_w = max(12, int(16 * s))
+        bar_w = width - pad - margin - pedal_w - int(16 * s)
         fill = min(1.0, max(0.0, float(getattr(inputs, "bar_fill", 0.0))))
         canvas.coords(self._ids["bar_bg"], bar_x, bar_y, bar_x + bar_w, bar_y + bar_h)
         canvas.coords(self._ids["bar"], bar_x, bar_y, bar_x + bar_w * fill, bar_y + bar_h)
         canvas.itemconfigure(self._ids["bar"], fill=accent)
-        guide = min(1.0, max(0.0, float(getattr(inputs, "brake_guide", 0.0))))
-        guide_y = bar_y + bar_h + int(8 * s)
-        canvas.coords(self._ids["guide_bg"], bar_x, guide_y, bar_x + bar_w, guide_y + max(6, int(8 * s)))
-        canvas.coords(self._ids["guide"], bar_x, guide_y, bar_x + bar_w * guide, guide_y + max(6, int(8 * s)))
+        self._brake_bar(inputs, width, height, margin, s)
+        if getattr(inputs, "draw_arrow", False):
+            ax = pad + int(86 * s)
+            ay = margin + int(18 * s)
+            ah = max(12, int(16 * s))
+            canvas.coords(self._ids["arrow"], ax, ay, ax, ay + ah, ax + int(12 * s), ay + ah / 2)
+            canvas.itemconfigure(self._ids["arrow"], state="normal", fill=accent)
+            canvas.coords(self._ids["headline"], ax + int(16 * s), margin + int(6 * s))
+        else:
+            canvas.itemconfigure(self._ids["arrow"], state="hidden")
+            canvas.coords(self._ids["headline"], pad + int(90 * s), margin + int(6 * s))
         canvas.coords(self._ids["next"], pad, height - margin - int(4 * s))
         canvas.itemconfigure(self._ids["next"], text=nxt or getattr(inputs, "bar_label", ""), font=("Segoe UI", small))
         canvas.coords(self._ids["move"], width - margin, height - margin)
@@ -266,6 +280,30 @@ class OverlayWindow:
                 f"overlay draw: phase={state[0]} headline={headline!r} hint={hint!r} "
                 f"speed={speed} pos={self.win.winfo_x()},{self.win.winfo_y()} size={width}x{height}"
             )
+
+    def _brake_bar(self, inputs, width: int, height: int, margin: int, scale: float) -> None:
+        """Live pedal fill with a tick at the reference pressure. Hidden off the brakes."""
+        assert self.canvas is not None
+        canvas = self.canvas
+        if not getattr(inputs, "show_brake_bar", False):
+            for name in ("guide_bg", "guide_ghost", "guide", "guide_mark"):
+                canvas.coords(self._ids[name], 0, 0, 0, 0)
+            return
+        live = min(1.0, max(0.0, float(getattr(inputs, "live_brake", 0.0))))
+        target = min(1.0, max(0.0, float(getattr(inputs, "target_brake", 0.0))))
+        color = _ACCENT.get(getattr(inputs, "brake_match", "neutral"), TEXT)
+        top = margin + int(16 * scale)
+        bottom = height - margin - int(22 * scale)
+        left = width - margin - max(14, int(18 * scale))
+        right = left + max(10, int(12 * scale))
+        canvas.coords(self._ids["guide_bg"], left, top, right, bottom)
+        ghost_top = bottom - (bottom - top) * target
+        canvas.coords(self._ids["guide_ghost"], left, ghost_top, right, bottom)
+        canvas.itemconfigure(self._ids["guide_ghost"], fill="#5c6774")
+        live_top = bottom - (bottom - top) * live
+        canvas.coords(self._ids["guide"], left, live_top, right, bottom)
+        canvas.itemconfigure(self._ids["guide"], fill=color)
+        canvas.coords(self._ids["guide_mark"], left - int(3 * scale), ghost_top - 1, right + int(3 * scale), ghost_top + 2)
 
     def _press(self, event) -> None:
         if not self.get_adjust() or self.win is None:

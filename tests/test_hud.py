@@ -36,7 +36,9 @@ def test_phases_count_down_then_brake_then_throttle():
     hard = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.7, points=[_point()])
     assert hard.phase == "braking"
     assert hard.hint == "brake harder"
-    assert hard.headline.startswith("→")
+    assert hard.draw_arrow
+    assert "→" not in hard.headline
+    assert hard.show_brake_bar
     assert hard.brake_guide > 0.2
     ok = hud_state(speed_mps=26.0, lap_dist_m=545, length_m=4000, brake=0.3, points=[_point()])
     assert ok.phase == "braking"
@@ -46,6 +48,31 @@ def test_phases_count_down_then_brake_then_throttle():
     assert gas.phase == "throttle"
     assert gas.headline == "THROTTLE"
     assert gas.hint in ("gentle", "full")
+
+
+def test_brake_bar_follows_the_reference_trace():
+    under = hud_state(
+        speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.40,
+        points=[_point()], reference_brake=0.80,
+    )
+    assert under.show_brake_bar
+    assert abs(under.target_brake - 0.80) < 1e-6
+    assert abs(under.live_brake - 0.40) < 1e-6
+    assert under.brake_match == "red"
+    matched = hud_state(
+        speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.84,
+        points=[_point()], reference_brake=0.80,
+    )
+    assert matched.brake_match == "green"
+    over = hud_state(
+        speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.95,
+        points=[_point()], reference_brake=0.80,
+    )
+    assert over.brake_match == "amber"
+    cruise = hud_state(speed_mps=52, lap_dist_m=100, length_m=4000, brake=0, points=[_point()])
+    assert cruise.show_brake_bar is False
+    at_point = hud_state(speed_mps=48, lap_dist_m=500, length_m=4000, brake=0.2, points=[_point()])
+    assert 0.85 <= at_point.target_brake <= 0.92
 
 
 def test_learning_lap_still_shows_speed():

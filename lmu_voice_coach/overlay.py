@@ -91,6 +91,11 @@ class OverlayInputs:
     bar_label: str = ""
     brake_guide: float = 0.0
     accent: str = "neutral"
+    live_brake: float = 0.0
+    target_brake: float = 0.0
+    brake_match: str = "dim"
+    show_brake_bar: bool = False
+    draw_arrow: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +311,10 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
             session._hud_count = count
     points = list(getattr(session, "_hud_points", None) or [])
     learning = sample is not None and not session.corners and not points
+    reference_brake = None
+    ref = getattr(session, "reference", None)
+    if sample is not None and ref is not None and getattr(ref, "brake", None):
+        reference_brake = float(ref.brake[ref.index_of(sample.lap_dist_m)])
     state = hud_state(
         speed_mps=speed,
         lap_dist_m=dist,
@@ -314,6 +323,7 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         points=points,
         unit=unit,
         learning=learning or not points,
+        reference_brake=reference_brake,
     )
     hud_fields = dict(
         speed_mps=speed,
@@ -328,6 +338,11 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         bar_label=state.bar_label,
         brake_guide=state.brake_guide,
         accent=state.accent,
+        live_brake=state.live_brake,
+        target_brake=state.target_brake,
+        brake_match=state.brake_match,
+        show_brake_bar=state.show_brake_bar,
+        draw_arrow=state.draw_arrow,
     )
     if sample is None or sample.track_length_m <= 100 or not points:
         return OverlayInputs(

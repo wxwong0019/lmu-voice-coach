@@ -59,4 +59,6 @@ def test_our_csv_round_trips_and_garage61_pct_uses_a_length(tmp_path):
     engine.session.track = "Spa"
     engine.session.car = "Oreca 07"
     engine.export_best_lap(out)
-    assert "lap_dist_m" in out.read_text(encoding="utf-8")
+    body = out.read_text(encoding="utf-8")
+    assert body.splitlines()[0].split(",").count("brake") == 1
+    assert "lap_dist_m" in body

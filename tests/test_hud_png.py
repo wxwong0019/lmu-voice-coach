@@ -23,7 +23,7 @@ def _state(name: str):
     if name == "brake":
         return hud_state(speed_mps=48, lap_dist_m=500, brake=0.2, **common)
     if name == "braking":
-        return hud_state(speed_mps=40, lap_dist_m=530, brake=0.8, **common)
+        return hud_state(speed_mps=40, lap_dist_m=530, brake=0.4, reference_brake=0.85, **common)
     if name == "ok":
         return hud_state(speed_mps=26, lap_dist_m=548, brake=0.25, **common)
     if name == "throttle":
@@ -43,14 +43,27 @@ def render_hud_png(state, path: Path) -> None:
     except TypeError:
         big = small = ImageFont.load_default()
     color = COLORS.get(state.accent, COLORS["neutral"])
+    pedal = COLORS.get(state.brake_match, (90, 98, 110))
     draw.text((36, 36), state.speed_text, fill=(244, 241, 234), font=big)
-    draw.text((160, 28), state.headline, fill=color, font=big)
+    text_x = 160
+    if state.draw_arrow:
+        draw.polygon([(150, 40), (150, 62), (168, 51)], fill=color)
+        text_x = 176
+    draw.text((text_x, 28), state.headline, fill=color, font=big)
     draw.text((160, 90), state.hint, fill=color, font=small)
     draw.text((36, 150), state.next_line or state.bar_label, fill=(180, 190, 200), font=small)
-    bar_w = int(560 * max(0.0, min(1.0, state.bar_fill)))
-    draw.rectangle((36, 124, 596, 142), fill=(44, 51, 60))
+    bar_w = int(520 * max(0.0, min(1.0, state.bar_fill)))
+    draw.rectangle((36, 124, 556, 142), fill=(44, 51, 60))
     if bar_w:
         draw.rectangle((36, 124, 36 + bar_w, 142), fill=color)
+    if state.show_brake_bar:
+        left, right, top, bottom = 578, 604, 36, 160
+        draw.rectangle((left, top, right, bottom), fill=(44, 51, 60))
+        ghost = bottom - int((bottom - top) * state.target_brake)
+        live = bottom - int((bottom - top) * state.live_brake)
+        draw.rectangle((left, ghost, right, bottom), fill=(92, 103, 116))
+        draw.rectangle((left, live, right, bottom), fill=pedal)
+        draw.rectangle((left - 4, ghost - 1, right + 4, ghost + 2), fill=(244, 241, 234))
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path)
 

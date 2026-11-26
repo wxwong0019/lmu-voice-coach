@@ -21,7 +21,7 @@ _ALIASES = {
     "speed_mps": ("speed_mps", "speedmps"),
     "speed_kmh": ("speed_kmh", "speedkmh", "speed", "ground speed", "groundspeed", "gps speed"),
     "throttle": ("throttle", "throttle pos", "throttlepos", "throttle_pos"),
-    "brake": ("brake", "brake pos", "brakepos", "brake_pos"),
+    "brake": ("brake", "brake pos", "brakepos", "brake_pos", "unfilteredbrake", "filteredbrake", "brakepressure"),
     "x": ("x", "posx", "position x", "positionx"),
     "z": ("z", "posz", "position z", "positionz"),
     "steering": ("steering", "steeringwheelangle", "steering wheel angle"),

@@ -59,6 +59,11 @@ class HudState:
     accent: str  # red, green, amber, neutral
     target_mps: float
     corner_name: str
+    live_brake: float = 0.0
+    target_brake: float = 0.0
+    brake_match: str = "dim"  # red under, amber over, green within 10%, dim hidden
+    show_brake_bar: bool = False
+    draw_arrow: bool = False
 
 
 def _ahead(target: float, car: float, length: float) -> float:
@@ -74,6 +79,49 @@ def _clamp01(value: float) -> float:
     return min(1.0, max(0.0, value))
 
 
+def brake_match(live: float, target: float) -> str:
+    """Red when the pedal is more than 10% under the target, amber when over, green inside."""
+    live = _clamp01(live)
+    target = _clamp01(target)
+    if live < target - 0.10:
+        return "red"
+    if live > target + 0.10:
+        return "amber"
+    return "green"
+
+
+def target_brake_pressure(
+    *,
+    phase: str,
+    to_brake: float,
+    to_apex: float,
+    speed_mps: float,
+    target_mps: float,
+    entry_mps: float,
+    peak: float,
+    reference_brake: float | None,
+) -> float:
+    """Reference-lap brake at this distance, or a peak that tapers to 0 by turn-in."""
+    if reference_brake is not None:
+        return _clamp01(reference_brake)
+    if phase not in ("approach", "brake", "braking"):
+        return 0.0
+    hit = min(0.92, max(0.85, peak if peak > 0 else 0.88))
+    if phase in ("approach", "brake"):
+        if phase == "brake" or to_brake <= 40.0:
+            return hit
+        ramp = _clamp01((APPROACH_M - to_brake) / max(1.0, APPROACH_M - 40.0))
+        return hit * ramp
+    span = max(8.0, entry_mps - target_mps)
+    speed_left = _clamp01((speed_mps - target_mps) / span)
+    if to_apex > 0:
+        dist_left = _clamp01(to_apex / max(1.0, to_apex + max(0.0, -to_brake)))
+        remain = min(speed_left, dist_left)
+    else:
+        remain = speed_left
+    return hit * remain
+
+
 def hud_state(
     *,
     speed_mps: float,
@@ -83,6 +131,7 @@ def hud_state(
     points: list[CuePoint],
     unit: str = "km/h",
     learning: bool = False,
+    reference_brake: float | None = None,
 ) -> HudState:
     """One frame of the HUD. Always includes the current speed."""
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
@@ -104,37 +153,71 @@ def hud_state(
     point, to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
     target_text = str(display_speed(point.target_mps, unit))
     next_line = f"next: {point.name} in {max(0, int(to_apex))} m, brake at {max(0, int(to_brake))} m"
+    zone = "cruise"
+    if to_brake > APPROACH_M:
+        zone = "cruise"
+    elif to_brake > BRAKE_FLASH_M:
+        zone = "approach"
+    elif to_brake > -8.0 and to_apex > 0:
+        zone = "brake"
+    elif to_apex > 0:
+        zone = "braking"
+    elif to_throttle > -25.0:
+        zone = "throttle"
+    live = _clamp01(brake)
+    target_pedal = target_brake_pressure(
+        phase=zone,
+        to_brake=to_brake,
+        to_apex=to_apex,
+        speed_mps=speed_mps,
+        target_mps=point.target_mps,
+        entry_mps=point.entry_mps,
+        peak=point.peak_brake,
+        reference_brake=reference_brake,
+    )
+    show_bar = zone in ("approach", "brake", "braking") and (target_pedal > 0.04 or live > 0.04)
+    match = brake_match(live, target_pedal) if show_bar else "dim"
+    pedal = dict(
+        live_brake=live,
+        target_brake=target_pedal if show_bar else 0.0,
+        brake_match=match,
+        show_brake_bar=show_bar,
+        brake_guide=target_pedal if show_bar else 0.0,
+    )
     if to_brake > APPROACH_M:
         return HudState(
             "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
-            0.0, "", 0.0, "neutral", point.target_mps, point.name,
+            0.0, "", accent="neutral", target_mps=point.target_mps, corner_name=point.name, **pedal,
         )
     if to_brake > BRAKE_FLASH_M:
         fill = _clamp01(to_brake / APPROACH_M)
         return HudState(
             "approach", speed_mps, speed_text, f"{int(to_brake)} m", "brake point",
-            next_line, fill, f"{int(to_brake)} m", 0.0, "amber", point.target_mps, point.name,
+            next_line, fill, f"{int(to_brake)} m", pedal["brake_guide"], "amber", point.target_mps, point.name,
+            **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         )
     if to_brake > -8.0 and to_apex > 0:
         return HudState(
-            "brake", speed_mps, speed_text, "BRAKE", f"→ {target_text}",
-            "", 1.0, "BRAKE", point.peak_brake, "red", point.target_mps, point.name,
+            "brake", speed_mps, speed_text, "BRAKE", target_text,
+            "", 1.0, "BRAKE", pedal["brake_guide"], "red", point.target_mps, point.name,
+            draw_arrow=True,
+            **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         )
     if to_apex > 0:
         span = max(1.0, point.entry_mps - point.target_mps)
         remain = speed_mps - point.target_mps
         fill = _clamp01(remain / span)
-        progress = _clamp01(1.0 - to_apex / max(1.0, to_apex + max(0.0, -to_brake)))
-        guide = point.peak_brake + (0.12 - point.peak_brake) * progress
         if speed_mps > point.target_mps + 1.5:
-            hint, accent, headline = "brake harder", "red", f"→ {target_text}"
+            hint, headline = "brake harder", target_text
         elif brake > 0.25 and speed_mps < point.target_mps - 2.0:
-            hint, accent, headline = "release", "amber", f"→ {target_text}"
+            hint, headline = "release", target_text
         else:
-            hint, accent, headline = "OK - turn in", "green", f"→ {target_text}"
+            hint, headline = "OK - turn in", target_text
         return HudState(
             "braking", speed_mps, speed_text, headline, hint, "",
-            fill, hint, _clamp01(guide), accent, point.target_mps, point.name,
+            fill, hint, pedal["brake_guide"], "green" if hint == "OK - turn in" else "red" if hint == "brake harder" else "amber", point.target_mps, point.name,
+            draw_arrow=True,
+            **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         )
     if to_throttle > -25.0:
         following = _next_after(points, point, length_m)
@@ -291,7 +374,8 @@ def voice_events(
             events.append(("Brake", "call"))
         elif state.phase == "braking" and f"{state.corner_name}:speed" not in spoken:
             spoken.add(f"{state.corner_name}:speed")
-            events.append((state.headline.replace("→ ", "").strip() or state.speed_text, "call"))
+            number = state.headline if state.headline.replace(" ", "").isdigit() else state.speed_text
+            events.append((number, "call"))
         elif state.phase == "throttle" and f"{state.corner_name}:throttle" not in spoken:
             spoken.add(f"{state.corner_name}:throttle")
             events.append(("throttle", "call"))
