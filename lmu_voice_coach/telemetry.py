@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -411,6 +412,42 @@ def plugin_dll_warning(plugins_folder: str) -> str:
     )
 
 
+_http_gate = threading.Lock()
+_http_busy = False
+
+
+def _http_get(url: str, timeout: float) -> bytes | None:
+    """GET with a hard wait. A black-holed local port must not stall the coach loop."""
+    global _http_busy
+    with _http_gate:
+        if _http_busy:
+            return None
+        _http_busy = True
+    box: dict = {}
+
+    def run() -> None:
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                box["status"] = getattr(response, "status", 200)
+                box["body"] = response.read(200_000)
+        except Exception as exc:
+            box["error"] = exc
+        finally:
+            with _http_gate:
+                global _http_busy
+                _http_busy = False
+
+    worker = threading.Thread(target=run, name="lmu-rest", daemon=True)
+    worker.start()
+    worker.join(timeout + 0.05)
+    if worker.is_alive():
+        return None
+    if box.get("error") is not None or int(box.get("status", 500)) >= 500:
+        return None
+    body = box.get("body")
+    return body if isinstance(body, bytes) else None
+
+
 def rest_api_is_up(timeout: float = 0.12, budget: float = 0.28) -> bool:
     """Probe the local LMU REST port without stalling the poll thread."""
     started = time.monotonic()
@@ -421,21 +458,19 @@ def rest_api_is_up(timeout: float = 0.12, budget: float = 0.28) -> bool:
             remaining = budget - (time.monotonic() - started)
             if remaining <= 0.02:
                 return False
-            try:
-                with urllib.request.urlopen(host + path, timeout=min(timeout, remaining)) as response:
-                    if getattr(response, "status", 200) < 500:
-                        return True
-            except Exception:
-                continue
+            if _http_get(host + path, min(timeout, remaining)) is not None:
+                return True
     return False
 
 
 def fetch_standings(timeout: float = 0.4) -> list | None:
     """Player rows from the built-in REST API. None when the game is not publishing them."""
     for host in ("http://127.0.0.1:6397", "http://[::1]:6397"):
+        body = _http_get(host + "/rest/watch/standings", timeout)
+        if body is None:
+            continue
         try:
-            with urllib.request.urlopen(host + "/rest/watch/standings", timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8", "replace"))
+            payload = json.loads(body.decode("utf-8", "replace"))
         except Exception:
             continue
         if isinstance(payload, list):

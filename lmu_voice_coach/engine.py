@@ -5,17 +5,17 @@ from __future__ import annotations
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .coach import CoachSession
 from .maps import write_corner_svg
 from .models import Cue, Settings, display_speed
 from .log import log_line
 from .overlay import OverlayInputs, cumulative_time, gather_overlay
-from .replay import ReplayClock, beginner_samples, demo_samples
+from .replay import ReplayClock, beginner_samples, reference_demo_parts
 from .store import Store
 from .telemetry import FAILED_TO_INIT, LiveSource
-from .trace import LapTrace
+from .trace import LapTrace, trace_from_samples
 
 
 @dataclass
@@ -73,6 +73,9 @@ class Engine:
         self._last_diagnostics = ""
         self._cum_id: int | None = None
         self._cum: list[float] | None = None
+        self._demo_total = 0
+        self._demo_fed = 0
+        self._demo_logged = 0.0
         self.session_dir = store.sessions / time.strftime("%Y%m%d_%H%M%S")
 
     def start(self) -> None:
@@ -93,16 +96,43 @@ class Engine:
         self.speaker.stop()
 
     def play_demo(self, kind: str = "reference", rate: float = 30.0) -> None:
-        samples = demo_samples() if kind == "reference" else beginner_samples()
-        self.play_samples(samples, rate)
+        if kind == "beginner":
+            self.play_samples(beginner_samples(), rate, reference=None)
+            return
+        reference, playback = reference_demo_parts()
+        self.play_samples(playback, rate, reference=reference)
 
-    def play_samples(self, samples, rate: float = 30.0) -> None:
+    def play_samples(self, samples, rate: float = 30.0, reference=None) -> None:
+        """Start a demo on the same feed/speak path as a live lap.
+
+        The first sample is copied onto the snapshot here, and "Demo started"
+        is queued before the poll thread has to notice. A live telemetry read
+        can be stuck; it must not be what makes the button look idle.
+        """
+        samples = list(samples)
         with self._lock:
-            self.session = CoachSession(settings=self.settings)
+            # The coaching toggle pauses live advice. Pressing Demo still speaks.
+            self.session = CoachSession(settings=replace(self.settings, coaching=True))
             self._loaded_key = ""
+            primed = self._prime_reference(reference)
             self._replay = ReplayClock(samples, rate)
+            self._demo_total = len(samples)
+            self._demo_fed = 0
+            self._demo_logged = 0.0
             self.snapshot.replay = True
-            self.snapshot.last_tip = "Playing a recorded demo."
+            self.snapshot.status = "Demo playing."
+            self.snapshot.last_tip = "Demo started"
+            self.snapshot.note = self.session.status_note
+            if samples:
+                self._copy_sample(samples[0])
+        kind = "reference" if reference else "samples"
+        self._log(
+            f"demo started: {len(samples)} samples, rate {rate:g}, "
+            f"reference {'yes' if primed else 'no'}, kind {kind}"
+        )
+        self.speaker.say("Demo started")
+        if self._thread is None or not self._thread.is_alive():
+            self.start()
 
     def _loop(self) -> None:
         self._log("live connection loop started")
@@ -122,14 +152,16 @@ class Engine:
         sample = None
         status = ""
         connected = False
+        playing_demo = False
         phrases: list[Cue] = []
         with self._lock:
             replay = self._replay
             session = self.session
         if replay is not None:
+            playing_demo = True
             due = replay.poll_due()
             connected = True
-            status = "Replay. No game needed."
+            status = "Demo playing."
             flush = False
             with self._lock:
                 if self._stop.is_set():
@@ -140,11 +172,13 @@ class Engine:
                 for item in due:
                     phrases.extend(self.session.feed(item))
                 sample = due[-1] if due else None
+                self._note_demo_progress(due)
                 if replay.finished:
                     self._replay = None
                     flush = True
                     self.snapshot.replay = False
             if flush:
+                self._log(f"demo finished: {self._demo_fed}/{self._demo_total} samples")
                 self._flush_summary()
         else:
             live = self.source.poll(self._stop)
@@ -159,7 +193,7 @@ class Engine:
                 if sample is not None and self.settings.coaching:
                     self._ensure_reference(sample.track, sample.car)
                     phrases = self.session.feed(sample)
-        if coaching:
+        if coaching or playing_demo:
             self._speak(phrases, sample)
         elif phrases:
             for phrase in phrases:
@@ -176,6 +210,42 @@ class Engine:
         if completed != self._saved_laps:
             self._saved_laps = completed
             self._flush_summary()
+
+    def _prime_reference(self, reference) -> bool:
+        if not reference:
+            return False
+        trace = trace_from_samples(list(reference))
+        if trace is None:
+            return False
+        lap_time = max(0.1, reference[-1].t - reference[0].t)
+        self.session.load_reference(trace, lap_time)
+        return True
+
+    def _copy_sample(self, sample) -> None:
+        snap = self.snapshot
+        snap.speed_mps = sample.speed_mps
+        snap.gear = _gear_label(sample.gear)
+        snap.rpm = sample.rpm
+        snap.throttle = sample.throttle
+        snap.brake = sample.brake
+        snap.steer = sample.steering
+        snap.track = sample.track
+        snap.car = sample.car
+        snap.lap = sample.lap_number
+
+    def _note_demo_progress(self, due: list) -> None:
+        if not due:
+            return
+        self._demo_fed += len(due)
+        now = time.monotonic()
+        if now - self._demo_logged < 0.5 and self._demo_fed < self._demo_total:
+            return
+        self._demo_logged = now
+        sample = due[-1]
+        self._log(
+            f"demo samples: {self._demo_fed}/{self._demo_total} "
+            f"speed={sample.speed_mps:.1f} dist={sample.lap_dist_m:.0f}"
+        )
 
     def _speak(self, phrases: list[Cue], sample) -> None:
         if sample is not None and hasattr(self.speaker, "set_position"):

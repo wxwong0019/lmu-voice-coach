@@ -323,3 +323,24 @@ def test_play_demo_and_stop_are_safe(tmp_path: Path):
     engine.play_demo("beginner", rate=80)
     time.sleep(0.15)
     engine.stop()
+
+
+def test_demo_queues_a_spoken_line(tmp_path: Path):
+    """Headless demo: samples move the snapshot and at least one line is queued."""
+    engine = Engine(Store(tmp_path), Settings(coaching=False), LogSpeaker())
+    engine.start()
+    engine.play_demo("reference", rate=80)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and len(engine.speaker.lines) < 2:
+        time.sleep(0.05)
+    snap = engine.copy_snapshot()
+    fed = engine._demo_fed
+    engine.stop()
+    assert engine.speaker.lines, "demo queued no speech"
+    assert "Demo started" in engine.speaker.lines
+    assert snap.speed_mps > 0
+    assert snap.track
+    assert fed > 0
+    log = (tmp_path / "coach.log").read_text(encoding="utf-8")
+    assert "demo started:" in log
+    assert "demo samples:" in log

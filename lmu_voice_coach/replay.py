@@ -219,6 +219,21 @@ def demo_samples() -> list[Sample]:
     return all_samples
 
 
+def reference_demo_parts() -> tuple[list[Sample], list[Sample]]:
+    """First lap is the reference. Playback is the next lap, so tips start immediately."""
+    samples = demo_samples()
+    if not samples:
+        return [], []
+    first = samples[0].lap_number
+    reference = [sample for sample in samples if sample.lap_number == first]
+    later = [sample for sample in samples if sample.lap_number != first]
+    if not later:
+        return [], samples
+    second = later[0].lap_number
+    playback = [sample for sample in later if sample.lap_number == second]
+    return reference, playback
+
+
 def beginner_samples() -> list[Sample]:
     """One big stop: full pedal, then the brake is dumped before the wheel turns."""
     samples: list[Sample] = []
