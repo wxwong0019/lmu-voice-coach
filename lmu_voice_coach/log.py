@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -17,12 +18,17 @@ def coach_log_path(root: Path | None = None) -> Path:
     return folder / "coach.log"
 
 
+_log_lock = threading.Lock()
+
+
 def log_line(text: str, root: Path | None = None) -> None:
     stamp = time.strftime("%H:%M:%S")
     line = f"{stamp} {text}\n"
     try:
-        with coach_log_path(root).open("a", encoding="utf-8") as handle:
-            handle.write(line)
+        with _log_lock:
+            with coach_log_path(root).open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
     except OSError as exc:
         print(f"coach log write failed: {exc}: {text}", file=sys.stderr)
 
