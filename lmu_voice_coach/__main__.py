@@ -83,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     wants_window = not args.text_only
     if not wants_window:
         settings = Settings()
+        demo_settings = Settings(verbosity="chatty")
         if args.demo_beginner:
             lines = run_text(beginner_samples(), settings)
             _print_lines(lines)
@@ -92,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
             _print_lines(lines)
             return 0
         if args.demo:
-            lines = run_text(demo_samples(), settings)
+            lines = run_text(demo_samples(), demo_settings)
             _print_lines(lines)
             return 0 if _demo_ok(lines) else 1
         parser.error("--text-only needs --demo, --demo-beginner, or --replay")

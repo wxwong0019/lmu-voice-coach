@@ -69,6 +69,9 @@ class CoachSession:
     _lock_seen: bool = False
     _spin_seen: bool = False
     _off_seen: bool = False
+    _call_phase: str = ""
+    _beep_mark: int | None = None
+    _calls_done: set[str] = field(default_factory=set)
 
     def load_reference(self, trace: LapTrace, lap_time_s: float) -> None:
         self.reference = trace
@@ -100,6 +103,9 @@ class CoachSession:
             self.spoken.clear()
             self.spoken_kind.clear()
             self.reviewed.clear()
+            self._call_phase = ""
+            self._beep_mark = None
+            self._calls_done.clear()
             self.lap_seen = sample.lap_number
 
         cues: list[Cue] = []
@@ -122,10 +128,47 @@ class CoachSession:
             tip = self._corner_tip(sample)
             if tip is not None:
                 cues.append(tip)
+        cues.extend(self._short_calls(sample))
         if cues:
             self.last_tip = cues[-1].text
             self.phrases_spoken.extend(cue.text for cue in cues)
         return cues
+
+    def _short_calls(self, sample: Sample) -> list[Cue]:
+        """'Brake', the target speed, and 'throttle'. Long tips stay in chatty."""
+        if not self.settings.voice_calls and not self.settings.voice_beeps:
+            return []
+        if sample.track_length_m <= 100:
+            return []
+        from .hud import estimate_cues, hud_state, points_from_corners, voice_events
+
+        points = points_from_corners(self.corners) if self.corners else estimate_cues(self.builder.samples, sample.car)
+        state = hud_state(
+            speed_mps=sample.speed_mps,
+            lap_dist_m=sample.lap_dist_m,
+            length_m=sample.track_length_m,
+            brake=sample.brake,
+            points=points,
+            unit=self.settings.speed_unit,
+            learning=not points,
+        )
+        to_brake = 0.0
+        if points and state.phase == "approach":
+            from .hud import _active
+
+            _point, to_brake, _apex, _throttle = _active(points, sample.lap_dist_m, sample.track_length_m)
+        events, mark = voice_events(
+            state,
+            calls=self.settings.voice_calls,
+            beeps=self.settings.voice_beeps,
+            beep_mark=self._beep_mark,
+            speed_mps=sample.speed_mps,
+            to_brake_m=to_brake,
+            spoken=self._calls_done,
+        )
+        self._call_phase = state.phase
+        self._beep_mark = mark
+        return [self._cue(text, kind, sample) for text, kind in events]
 
     def _switch_combo(self) -> None:
         self.reference = None
@@ -292,6 +335,8 @@ class CoachSession:
         return min(360.0, 230.0 + extra)
 
     def _corner_tip(self, sample: Sample) -> Cue | None:
+        if self.settings.verbosity != "chatty":
+            return None
         if not self.plan or sample.track_length_m <= 100:
             return None
         if not _clear_to_talk(sample):
@@ -314,6 +359,8 @@ class CoachSession:
 
     def _review_previous(self, sample: Sample) -> Cue | None:
         """Speak about the corner just exited, from this lap's own trace."""
+        if self.settings.verbosity != "chatty":
+            return None
         if not isinstance(self.reference, LapTrace) or not self.corners:
             return None
         if sample.track_length_m <= 100 or not _clear_to_talk(sample):

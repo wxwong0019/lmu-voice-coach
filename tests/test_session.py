@@ -13,7 +13,7 @@ from helpers import metrics, sample
 
 
 def test_demo_replay(tmp_path: Path):
-    lines, session = drive(demo_samples(), Settings(verbosity="normal"), Store(tmp_path))
+    lines, session = drive(demo_samples(), Settings(verbosity="chatty", voice_calls=False), Store(tmp_path))
     hits = [line for line in lines if re.search(r"Turn 3: brake (\d+) metres later", line)]
     assert 1 <= len(hits) <= 4
     metres = int(re.search(r"brake (\d+) metres later", hits[0]).group(1))
@@ -36,7 +36,7 @@ def test_demo_replay(tmp_path: Path):
 
 
 def test_does_not_talk_mid_corner_and_only_once():
-    settings = Settings(cooldown_s=6, verbosity="normal")
+    settings = Settings(cooldown_s=6, verbosity="chatty", voice_calls=False)
     session = CoachSession(settings=settings)
     session.reference = object()  # truthy so beginner mode stays off
     corner = metrics(index=3, name="Turn 3", brake_dist_m=2500)
@@ -55,7 +55,7 @@ def test_does_not_talk_mid_corner_and_only_once():
 
 
 def test_cooldown_blocks_a_second_corner():
-    settings = Settings(cooldown_s=8)
+    settings = Settings(cooldown_s=8, verbosity="chatty", voice_calls=False)
     session = CoachSession(settings=settings)
     session.reference = object()
     session.corners = [

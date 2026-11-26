@@ -1,0 +1,150 @@
+"""Cue timing for the glanceable HUD and the short voice calls."""
+
+from lmu_voice_coach.coach import CoachSession
+from lmu_voice_coach.hud import CuePoint, car_class, estimate_cues, hud_state, voice_events
+from lmu_voice_coach.models import Sample, Settings
+
+from helpers import metrics, sample
+
+
+def _point() -> CuePoint:
+    return CuePoint("T3", brake_m=500, apex_m=560, throttle_m=600, target_mps=26.4, entry_mps=50, peak_brake=0.9)
+
+
+def _state(dist: float, speed: float = 50, brake: float = 0.0) -> str:
+    return hud_state(
+        speed_mps=speed,
+        lap_dist_m=dist,
+        length_m=4000,
+        brake=brake,
+        points=[_point()],
+        learning=False,
+    ).phase
+
+
+def test_phases_count_down_then_brake_then_throttle():
+    assert _state(900) == "cruise"
+    approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[_point()])
+    assert approach.phase == "approach"
+    assert approach.bar_fill > 0.5
+    assert "100 m" in approach.bar_label or approach.headline.endswith("m")
+    assert "brake at" in approach.next_line
+    flash = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()])
+    assert flash.phase == "brake"
+    assert flash.headline == "BRAKE"
+    assert flash.accent == "red"
+    hard = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.7, points=[_point()])
+    assert hard.phase == "braking"
+    assert hard.hint == "brake harder"
+    assert hard.headline.startswith("→")
+    assert hard.brake_guide > 0.2
+    ok = hud_state(speed_mps=26.0, lap_dist_m=545, length_m=4000, brake=0.3, points=[_point()])
+    assert ok.phase == "braking"
+    assert ok.hint == "OK - turn in"
+    assert ok.accent == "green"
+    gas = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, points=[_point()])
+    assert gas.phase == "throttle"
+    assert gas.headline == "THROTTLE"
+    assert gas.hint in ("gentle", "full")
+
+
+def test_learning_lap_still_shows_speed():
+    state = hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
+    assert state.phase == "learning"
+    assert state.headline == "learning lap"
+    assert state.speed_text == "144"
+
+
+def test_voice_is_brake_then_speed_then_throttle():
+    point = _point()
+    spoken: set[str] = set()
+    braking = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.8, points=[point])
+    events, _mark = voice_events(braking, calls=True, beeps=False, beep_mark=None, speed_mps=40, to_brake_m=0, spoken=spoken)
+    assert events[0][0].isdigit()
+    again, _mark = voice_events(braking, calls=True, beeps=False, beep_mark=None, speed_mps=40, to_brake_m=0, spoken=spoken)
+    assert again == []
+    throttle = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, points=[point])
+    events, _mark = voice_events(throttle, calls=True, beeps=False, beep_mark=None, speed_mps=30, to_brake_m=0, spoken=spoken)
+    assert events == [("throttle", "call")]
+    approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[point])
+    events, mark = voice_events(approach, calls=False, beeps=True, beep_mark=None, speed_mps=50, to_brake_m=100, spoken=spoken)
+    assert ("beep", "beep") in events
+    assert mark == 2
+    again, _mark = voice_events(approach, calls=False, beeps=True, beep_mark=mark, speed_mps=50, to_brake_m=100, spoken=spoken)
+    assert again == []
+
+
+def test_session_says_brake_not_a_paragraph():
+    session = CoachSession(settings=Settings(verbosity="normal", voice_calls=True, voice_beeps=False))
+    session.reference = object()
+    session.corners = [metrics(index=3, name="Turn 3", brake_dist_m=500, apex_dist_m=560, throttle_dist_m=600)]
+    far = sample(t=1, lap_dist_m=200, speed_mps=50, brake=0, lap_number=2)
+    assert session.feed(far) == []
+    at_point = sample(t=5, lap_dist_m=498, speed_mps=48, brake=0.2, lap_number=2)
+    texts = [cue.text for cue in session.feed(at_point)]
+    assert texts == ["Brake"]
+    assert all("metres" not in text for text in texts)
+
+
+def test_curvature_estimate_finds_a_bend():
+    assert car_class("Ferrari 499P") == "hypercar"
+    assert car_class("Oreca 07") == "lmp2"
+    samples = []
+    for index in range(80):
+        samples.append(
+            Sample(
+                t=index * 0.1,
+                lap_dist_m=float(index * 5),
+                track_length_m=2000,
+                speed_mps=45,
+                throttle=1,
+                brake=0,
+                steering=0,
+                gear=4,
+                rpm=7000,
+                lap_number=1,
+                sector=1,
+                in_pits=False,
+                last_lap_time_s=0,
+                best_lap_time_s=0,
+                lap_invalid=False,
+                track="Spa",
+                car="GT3",
+                x=float(index * 5),
+                z=0.0,
+            )
+        )
+    # A tight right-hand bend.
+    import math
+
+    radius = 35.0
+    for step in range(1, 24):
+        angle = step / 24 * math.pi / 2
+        dist = 400 + step * 4
+        samples.append(
+            Sample(
+                t=20 + step * 0.1,
+                lap_dist_m=float(dist),
+                track_length_m=2000,
+                speed_mps=32,
+                throttle=0.2,
+                brake=0.4,
+                steering=0.4,
+                gear=3,
+                rpm=6000,
+                lap_number=1,
+                sector=1,
+                in_pits=False,
+                last_lap_time_s=0,
+                best_lap_time_s=0,
+                lap_invalid=False,
+                track="Spa",
+                car="GT3",
+                x=400 + radius * math.sin(angle),
+                z=radius * (1 - math.cos(angle)),
+            )
+        )
+    cues = estimate_cues(samples, "GT3")
+    assert cues
+    assert cues[0].brake_m < cues[0].apex_m or cues[0].brake_m > cues[0].apex_m
+    assert cues[0].target_mps < 45

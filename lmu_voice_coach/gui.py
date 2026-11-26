@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -161,6 +162,16 @@ class CoachApp:
             bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
         )
         self.overlay_check.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.voice_calls = tk.BooleanVar(value=self.engine.settings.voice_calls)
+        self.voice_beeps = tk.BooleanVar(value=self.engine.settings.voice_beeps)
+        tk.Checkbutton(
+            glass, text="Voice calls", variable=self.voice_calls, command=self._apply_settings,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        ).grid(row=4, column=0, sticky="w")
+        tk.Checkbutton(
+            glass, text="3-2-1 beeps", variable=self.voice_beeps, command=self._apply_settings,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        ).grid(row=4, column=1, sticky="w")
         self.overlay_move = tk.BooleanVar(value=False)
         tk.Checkbutton(
             glass, text="Move overlay", variable=self.overlay_move, command=self._sync_overlay,
@@ -209,6 +220,8 @@ class CoachApp:
         settings.call_target_speed = bool(self.call_speed.get())
         settings.rate = int(self.rate.get())
         settings.volume = int(self.volume.get()) / 100.0
+        settings.voice_calls = bool(self.voice_calls.get())
+        settings.voice_beeps = bool(self.voice_beeps.get())
         settings.overlay_enabled = bool(self.overlay_on.get())
         settings.overlay_opacity = clamp_opacity(int(self.overlay_opacity.get()) / 100.0)
         settings.overlay_scale = clamp_scale(int(self.overlay_size.get()) / 100.0)
@@ -335,7 +348,22 @@ class CoachApp:
         self.root.mainloop()
 
 
+def _dpi_aware() -> None:
+    if os.name != "nt":
+        return
+    import ctypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            return
+
+
 def run_gui(store: Store | None = None, settings=None, auto_demo: str | None = None, replay_path=None) -> None:
+    _dpi_aware()
     store = store or Store()
     settings = settings or store.load_settings()
     speaker = make_speaker()

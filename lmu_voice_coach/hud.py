@@ -1,0 +1,298 @@
+"""Glanceable brake and throttle cues. No window and no drawing.
+
+The overlay and the short voice calls both use ``hud_state``. Before a
+reference lap exists, corners are estimated from the driven path.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from .models import display_speed
+from .trace import signed_delta_m
+
+APPROACH_M = 160.0
+BRAKE_FLASH_M = 12.0
+# Class defaults: longitudinal g, lateral g. Conservative, not a setup sheet.
+CLASS_G = {
+    "hypercar": (2.3, 2.2),
+    "lmp2": (2.0, 1.9),
+    "gte": (1.55, 1.45),
+    "gt3": (1.65, 1.55),
+}
+
+
+def car_class(name: str) -> str:
+    text = (name or "").lower()
+    if any(token in text for token in ("hyper", "499", "963", "9x8", "v-series")):
+        return "hypercar"
+    if any(token in text for token in ("lmp2", "oreca")):
+        return "lmp2"
+    if "gte" in text:
+        return "gte"
+    return "gt3"
+
+
+@dataclass(frozen=True, slots=True)
+class CuePoint:
+    name: str
+    brake_m: float
+    apex_m: float
+    throttle_m: float
+    target_mps: float
+    entry_mps: float
+    peak_brake: float = 0.85
+
+
+@dataclass(frozen=True, slots=True)
+class HudState:
+    phase: str
+    speed_mps: float
+    speed_text: str
+    headline: str
+    hint: str
+    next_line: str
+    bar_fill: float
+    bar_label: str
+    brake_guide: float
+    accent: str  # red, green, amber, neutral
+    target_mps: float
+    corner_name: str
+
+
+def _ahead(target: float, car: float, length: float) -> float:
+    """Signed metres from the car to ``target``. Positive means still ahead."""
+    if length <= 0:
+        return target - car
+    return signed_delta_m(target, car, length)
+
+
+def _clamp01(value: float) -> float:
+    if value != value:
+        return 0.0
+    return min(1.0, max(0.0, value))
+
+
+def hud_state(
+    *,
+    speed_mps: float,
+    lap_dist_m: float,
+    length_m: float,
+    brake: float,
+    points: list[CuePoint],
+    unit: str = "km/h",
+    learning: bool = False,
+) -> HudState:
+    """One frame of the HUD. Always includes the current speed."""
+    speed_text = str(display_speed(max(0.0, speed_mps), unit))
+    if not points or length_m <= 100:
+        return HudState(
+            phase="learning",
+            speed_mps=speed_mps,
+            speed_text=speed_text,
+            headline="learning lap" if learning or not points else speed_text,
+            hint="speed",
+            next_line="",
+            bar_fill=0.0,
+            bar_label="",
+            brake_guide=0.0,
+            accent="neutral",
+            target_mps=0.0,
+            corner_name="",
+        )
+    point, to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
+    target_text = str(display_speed(point.target_mps, unit))
+    next_line = f"next: {point.name} in {max(0, int(to_apex))} m, brake at {max(0, int(to_brake))} m"
+    if to_brake > APPROACH_M:
+        return HudState(
+            "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
+            0.0, "", 0.0, "neutral", point.target_mps, point.name,
+        )
+    if to_brake > BRAKE_FLASH_M:
+        fill = _clamp01(to_brake / APPROACH_M)
+        return HudState(
+            "approach", speed_mps, speed_text, f"{int(to_brake)} m", "brake point",
+            next_line, fill, f"{int(to_brake)} m", 0.0, "amber", point.target_mps, point.name,
+        )
+    if to_brake > -8.0 and to_apex > 0:
+        return HudState(
+            "brake", speed_mps, speed_text, "BRAKE", f"→ {target_text}",
+            "", 1.0, "BRAKE", point.peak_brake, "red", point.target_mps, point.name,
+        )
+    if to_apex > 0:
+        span = max(1.0, point.entry_mps - point.target_mps)
+        remain = speed_mps - point.target_mps
+        fill = _clamp01(remain / span)
+        progress = _clamp01(1.0 - to_apex / max(1.0, to_apex + max(0.0, -to_brake)))
+        guide = point.peak_brake + (0.12 - point.peak_brake) * progress
+        if speed_mps > point.target_mps + 1.5:
+            hint, accent, headline = "brake harder", "red", f"→ {target_text}"
+        elif brake > 0.25 and speed_mps < point.target_mps - 2.0:
+            hint, accent, headline = "release", "amber", f"→ {target_text}"
+        else:
+            hint, accent, headline = "OK - turn in", "green", f"→ {target_text}"
+        return HudState(
+            "braking", speed_mps, speed_text, headline, hint, "",
+            fill, hint, _clamp01(guide), accent, point.target_mps, point.name,
+        )
+    if to_throttle > -25.0:
+        following = _next_after(points, point, length_m)
+        gap = 999.0 if following is None else _ahead(following.brake_m, point.throttle_m, length_m)
+        style = "gentle" if gap < 120 else "full"
+        return HudState(
+            "throttle", speed_mps, speed_text, "THROTTLE", style, "",
+            1.0, style, 0.0, "green", point.target_mps, point.name,
+        )
+    return HudState(
+        "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
+        0.0, "", 0.0, "neutral", point.target_mps, point.name,
+    )
+
+
+def _active(points: list[CuePoint], dist: float, length: float):
+    """The corner we are in, else the next brake point ahead."""
+    inside = []
+    ahead = []
+    for point in points:
+        to_brake = _ahead(point.brake_m, dist, length)
+        to_apex = _ahead(point.apex_m, dist, length)
+        to_throttle = _ahead(point.throttle_m, dist, length)
+        row = (point, to_brake, to_apex, to_throttle)
+        if to_brake <= BRAKE_FLASH_M and to_throttle >= -25.0:
+            inside.append(row)
+        elif to_brake > 0:
+            ahead.append(row)
+    if inside:
+        return min(inside, key=lambda row: abs(row[1]))
+    if ahead:
+        return min(ahead, key=lambda row: row[1])
+    point = points[0]
+    return (
+        point,
+        _ahead(point.brake_m, dist, length),
+        _ahead(point.apex_m, dist, length),
+        _ahead(point.throttle_m, dist, length),
+    )
+
+
+def _next_after(points: list[CuePoint], current: CuePoint, length: float) -> CuePoint | None:
+    ahead = [item for item in points if item is not current and _ahead(item.brake_m, current.throttle_m, length) > 5]
+    if not ahead:
+        return None
+    return min(ahead, key=lambda item: _ahead(item.brake_m, current.throttle_m, length))
+
+
+def points_from_corners(corners) -> list[CuePoint]:
+    found = []
+    for corner in corners:
+        found.append(
+            CuePoint(
+                name=corner.name,
+                brake_m=float(corner.brake_dist_m),
+                apex_m=float(corner.apex_dist_m),
+                throttle_m=float(corner.throttle_dist_m),
+                target_mps=float(corner.min_speed_mps),
+                entry_mps=float(corner.entry_speed_mps) or float(corner.min_speed_mps) + 15.0,
+                peak_brake=float(corner.peak_brake) or 0.85,
+            )
+        )
+    return found
+
+
+def estimate_cues(samples, car: str = "") -> list[CuePoint]:
+    """Conservative corners from the x/z path. Empty until the lap has a real bend."""
+    usable = [item for item in samples if item.track_length_m > 100 and not item.in_pits]
+    if len(usable) < 12:
+        return []
+    length = usable[-1].track_length_m
+    decel_g, lat_g = CLASS_G[car_class(car or usable[-1].car)]
+    decel = decel_g * 9.81
+    lat_limit = lat_g * 9.81
+    observed = 0.0
+    for earlier, later in zip(usable, usable[1:]):
+        gap = later.lap_dist_m - earlier.lap_dist_m
+        drop = earlier.speed_mps - later.speed_mps
+        if gap > 0.8 and drop > 0:
+            observed = max(observed, drop / gap)
+    if observed > 1.0:
+        decel = max(decel, min(observed, 30.0))
+    curve: list[tuple[float, float, float]] = []
+    for index in range(1, len(usable) - 1):
+        x0, z0 = usable[index - 1].x, usable[index - 1].z
+        x1, z1 = usable[index].x, usable[index].z
+        x2, z2 = usable[index + 1].x, usable[index + 1].z
+        a = math.hypot(x1 - x0, z1 - z0)
+        b = math.hypot(x2 - x1, z2 - z1)
+        c = math.hypot(x2 - x0, z2 - z0)
+        if a < 1.0 or b < 1.0 or c < 1.0:
+            continue
+        area = abs((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) * 0.5
+        kappa = 4.0 * area / (a * b * c)
+        speed = usable[index].speed_mps
+        if speed * speed * kappa > lat_limit * 0.55 and kappa > 0.004:
+            curve.append((usable[index].lap_dist_m, kappa, speed))
+    if not curve:
+        return []
+    groups: list[list[tuple[float, float, float]]] = [[curve[0]]]
+    for item in curve[1:]:
+        if item[0] - groups[-1][-1][0] < 40:
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+    cues: list[CuePoint] = []
+    for number, group in enumerate(groups, start=1):
+        apex_m, kappa, speed = max(group, key=lambda row: row[1])
+        target = min(speed, math.sqrt(lat_limit / max(kappa, 1e-4)))
+        target = max(12.0, min(target, speed))
+        entry = max(speed, target + 8.0)
+        needed = max(0.0, entry * entry - target * target) / (2.0 * decel)
+        brake_m = (apex_m - max(25.0, needed)) % length
+        throttle_m = (apex_m + 35.0) % length
+        cues.append(
+            CuePoint(
+                name=f"T{number}",
+                brake_m=brake_m,
+                apex_m=apex_m % length,
+                throttle_m=throttle_m,
+                target_mps=target,
+                entry_mps=entry,
+                peak_brake=0.8,
+            )
+        )
+    return cues
+
+
+def voice_events(
+    state: HudState,
+    *,
+    calls: bool,
+    beeps: bool,
+    beep_mark: int | None,
+    speed_mps: float,
+    to_brake_m: float,
+    spoken: set[str],
+) -> tuple[list[tuple[str, str]], int | None]:
+    """One Brake, one target speed, and one throttle per corner, plus optional 3-2-1 beeps."""
+    events: list[tuple[str, str]] = []
+    mark = beep_mark
+    if beeps and state.phase == "approach" and speed_mps > 8 and to_brake_m > 0:
+        seconds = int(to_brake_m / speed_mps)
+        beep_key = f"{state.corner_name}:beep:{seconds}"
+        if seconds in (1, 2, 3) and beep_key not in spoken:
+            spoken.add(beep_key)
+            events.append(("beep", "beep"))
+            mark = seconds
+    elif state.phase != "approach":
+        mark = None
+    if calls and state.corner_name:
+        if state.phase == "brake" and f"{state.corner_name}:brake" not in spoken:
+            spoken.add(f"{state.corner_name}:brake")
+            events.append(("Brake", "call"))
+        elif state.phase == "braking" and f"{state.corner_name}:speed" not in spoken:
+            spoken.add(f"{state.corner_name}:speed")
+            events.append((state.headline.replace("→ ", "").strip() or state.speed_text, "call"))
+        elif state.phase == "throttle" and f"{state.corner_name}:throttle" not in spoken:
+            spoken.add(f"{state.corner_name}:throttle")
+            events.append(("throttle", "call"))
+    return events, mark

@@ -156,7 +156,7 @@ def test_new_best_rebuilds_a_plan_from_the_reference():
 
 
 def test_early_braker_is_called_from_the_last_brake_point():
-    session = CoachSession(settings=Settings(cooldown_s=0))
+    session = CoachSession(settings=Settings(cooldown_s=0, verbosity="chatty", voice_calls=False))
     session.reference = object()
     corner = metrics(index=1, name="Turn 1", brake_dist_m=2500, end_dist_m=2700)
     session.corners = [corner]

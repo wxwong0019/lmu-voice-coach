@@ -19,7 +19,13 @@ jobs:
           sudo apt-get install -y python3-tk
           python -m pip install -r requirements-dev.txt
       - name: Unit tests
-        run: python -m pytest -q
+        run: |
+          mkdir -p hud-preview
+          HUD_PNG_DIR="$PWD/hud-preview" python -m pytest -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hud-preview
+          path: hud-preview/
       - name: Replay demo
         run: |
           python -m lmu_voice_coach --demo --text-only
@@ -32,6 +38,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Screenshot the overlay window
+        shell: pwsh
+        run: python scripts/overlay_screenshot.py overlay-shot.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overlay-screenshot
+          path: overlay-shot.png
       - name: Build portable exe
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1

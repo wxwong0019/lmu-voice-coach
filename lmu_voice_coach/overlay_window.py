@@ -11,10 +11,11 @@ import ctypes
 import os
 import tkinter as tk
 
-from .overlay import clamp_opacity, clamp_scale, frame_from_inputs, frame_signature, normalise_hotkey
+from .log import log_line
+from .overlay import clamp_opacity, clamp_scale, normalise_hotkey
 
-BASE_W = 440
-BASE_H = 152
+BASE_W = 560
+BASE_H = 168
 TICK_MS = 40  # 25 Hz
 KEY = "#010203"
 PANEL = "#14181f"
@@ -48,6 +49,7 @@ class OverlayWindow:
         self._ids: dict[str, int] = {}
         self._after: str | None = None
         self._sig = None
+        self._logged_draw = None
         self._adjust = False
         self._opacity = -1.0
         self._box = (0, 0)
@@ -66,7 +68,13 @@ class OverlayWindow:
         self.win.deiconify()
         # Withdraw/deiconify on Windows can drop the borderless flag.
         self.win.overrideredirect(True)
+        self._place()
         self._apply_chrome(force=True)
+        self._draw(force=True)
+        try:
+            self.win.update_idletasks()
+        except tk.TclError:
+            pass
         self._schedule()
 
     def close(self) -> None:
@@ -92,7 +100,6 @@ class OverlayWindow:
             win.attributes("-topmost", True)
         except tk.TclError:
             pass
-        _set_color_key(win)
         win.protocol("WM_DELETE_WINDOW", lambda: self.set_visible(False))
         canvas = tk.Canvas(win, width=width, height=height, bg=KEY, highlightthickness=0, bd=0)
         canvas.pack(fill="both", expand=True)
@@ -105,6 +112,11 @@ class OverlayWindow:
         self.win = win
         self.canvas = canvas
         self._create_items()
+        self._place()
+        log_line(
+            f"overlay created: pos={win.winfo_x()},{win.winfo_y()} size={width}x{height} "
+            f"dpi={_dpi(win)} monitor={_primary_work(win)}"
+        )
         win.withdraw()
 
     def _create_items(self) -> None:
@@ -112,18 +124,14 @@ class OverlayWindow:
         canvas = self.canvas
         self._ids = {
             "panel": canvas.create_rectangle(0, 0, 10, 10, fill=PANEL, outline=""),
-            "delta": canvas.create_text(0, 0, anchor="nw", fill=TEXT, text=""),
-            "corner": canvas.create_text(0, 0, anchor="ne", fill=AMBER, text=""),
-            "tip": canvas.create_text(0, 0, anchor="nw", fill=TEXT, text=""),
-            "marker_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
-            "marker": canvas.create_rectangle(0, 0, 10, 10, fill=AMBER, outline=""),
-            "marker_label": canvas.create_text(0, 0, anchor="e", fill=MUTED, text=""),
-            "thr_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
-            "thr": canvas.create_rectangle(0, 0, 10, 10, fill=GREEN, outline=""),
-            "thr_label": canvas.create_text(0, 0, anchor="w", fill=MUTED, text="throttle"),
-            "brk_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
-            "brk": canvas.create_rectangle(0, 0, 10, 10, fill=BRAKE, outline=""),
-            "brk_label": canvas.create_text(0, 0, anchor="w", fill=MUTED, text="brake"),
+            "speed": canvas.create_text(0, 0, anchor="nw", fill=TEXT, text="0"),
+            "headline": canvas.create_text(0, 0, anchor="nw", fill=TEXT, text=""),
+            "hint": canvas.create_text(0, 0, anchor="nw", fill=MUTED, text=""),
+            "next": canvas.create_text(0, 0, anchor="sw", fill=MUTED, text=""),
+            "bar_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
+            "bar": canvas.create_rectangle(0, 0, 10, 10, fill=AMBER, outline=""),
+            "guide_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
+            "guide": canvas.create_rectangle(0, 0, 10, 10, fill=BRAKE, outline=""),
             "move": canvas.create_text(0, 0, anchor="se", fill=AMBER, text=""),
         }
 
@@ -143,116 +151,120 @@ class OverlayWindow:
             return
         if not self.get_settings().overlay_enabled:
             return
-        try:
-            visible = bool(self.win.winfo_viewable())
-        except tk.TclError:
-            return
-        if not visible:
-            self._schedule()
-            return
         self._ticks += 1
-        self._apply_chrome(force=self._ticks % 50 == 0)
-        settings = self.get_settings()
-        scale = clamp_scale(settings.overlay_scale)
-        frame = frame_from_inputs(self.get_inputs())
-        sig = (frame_signature(frame), round(scale, 2), self._adjust)
-        if sig != self._sig:
-            self._sig = sig
-            self._render(frame, scale)
+        self._draw(force=self._ticks % 25 == 0)
         self._schedule()
+
+    def _draw(self, force: bool = False) -> None:
+        if self.win is None or self.canvas is None:
+            return
+        self._apply_chrome(force=force)
+        inputs = self.get_inputs()
+        scale = clamp_scale(self.get_settings().overlay_scale)
+        sig = (
+            getattr(inputs, "phase", ""),
+            getattr(inputs, "headline", ""),
+            getattr(inputs, "hint", ""),
+            getattr(inputs, "next_line", ""),
+            round(float(getattr(inputs, "bar_fill", 0.0)), 2),
+            round(float(getattr(inputs, "brake_guide", 0.0)), 2),
+            int(getattr(inputs, "speed_mps", 0.0)),
+            round(scale, 2),
+            self._adjust,
+        )
+        if force or sig != self._sig:
+            self._sig = sig
+            self._render(inputs, scale)
 
     def _apply_chrome(self, force: bool = False) -> None:
         assert self.win is not None and self.canvas is not None
         opacity = clamp_opacity(self.get_settings().overlay_opacity)
-        if force or opacity != self._opacity:
-            self._opacity = opacity
-            try:
-                self.win.attributes("-alpha", opacity)
-            except tk.TclError:
-                pass
-            _set_color_key(self.win)
         adjust = bool(self.get_adjust())
-        if force or adjust != self._adjust:
+        if force or opacity != self._opacity or adjust != self._adjust:
+            self._opacity = opacity
             self._adjust = adjust
             self.canvas.configure(cursor="fleur" if adjust else "arrow")
-            _set_click_through(self.win, enabled=not adjust)
+            _apply_layered(self.win, opacity, click_through=not adjust)
             self._sig = None
         if force:
             _raise_top(self.win)
 
-    def _render(self, frame, scale: float) -> None:
+    def _place(self) -> None:
+        assert self.win is not None
+        settings = self.get_settings()
+        width, height = self._box
+        if not getattr(settings, "overlay_placed", False):
+            x, y = bottom_center(self.win, width, height)
+            settings.overlay_x = x
+            settings.overlay_y = y
+            settings.overlay_placed = True
+            try:
+                self.on_move(x, y)
+            except Exception:
+                pass
+        else:
+            x, y = int(settings.overlay_x), int(settings.overlay_y)
+        self.win.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _render(self, inputs, scale: float) -> None:
         assert self.canvas is not None and self.win is not None
         width, height = _size(scale)
         if (width, height) != self._box:
             self._box = (width, height)
-            x, y = self.win.winfo_x(), self.win.winfo_y()
-            self.win.geometry(f"{width}x{height}+{x}+{y}")
             self.canvas.configure(width=width, height=height)
+            self._place()
         canvas = self.canvas
         s = scale
-        pad = max(8, int(12 * s))
-        title = max(9, int(12 * s))
-        body = max(10, int(15 * s))
-        small = max(8, int(9 * s))
-        canvas.coords(self._ids["panel"], 0, 0, width, height)
+        margin = max(8, int(10 * s))
+        pad = margin + max(8, int(12 * s))
+        speed_size = max(18, int(28 * s))
+        head_size = max(22, int(36 * s))
+        small = max(9, int(11 * s))
+        accent = _ACCENT.get(getattr(inputs, "accent", "neutral"), TEXT)
+        # The margin stays the color key so the corners are transparent.
+        canvas.configure(bg=KEY)
+        canvas.coords(self._ids["panel"], margin, margin, width - margin, height - margin)
         canvas.itemconfigure(
             self._ids["panel"],
             outline=AMBER if self._adjust else "",
             width=max(1, int(2 * s)) if self._adjust else 0,
         )
-        canvas.coords(self._ids["delta"], pad, int(8 * s))
-        canvas.itemconfigure(
-            self._ids["delta"],
-            text=frame.delta_text,
-            fill=_DELTA_COLOR.get(frame.delta_kind, TEXT),
-            font=("Segoe UI", title, "bold"),
-        )
-        corner = frame.corner_name
-        if frame.target_speed_text:
-            corner = f"{corner}   {frame.target_speed_text}".strip()
-        canvas.coords(self._ids["corner"], width - pad, int(8 * s))
-        canvas.itemconfigure(self._ids["corner"], text=corner, font=("Segoe UI", title, "bold"))
-        canvas.coords(self._ids["tip"], pad, int(34 * s))
-        canvas.itemconfigure(
-            self._ids["tip"],
-            text=frame.tip or "Waiting for a tip",
-            fill=TEXT if frame.tip else MUTED,
-            font=("Segoe UI", body, "bold"),
-            width=width - pad * 2,
-        )
-        bar_y = int(78 * s)
-        bar_h = max(8, int(12 * s))
+        speed = str(int(round(max(0.0, float(getattr(inputs, "speed_mps", 0.0))) * 3.6)))
+        unit = getattr(inputs, "speed_unit", "km/h")
+        if unit == "mph":
+            speed = str(int(round(max(0.0, float(getattr(inputs, "speed_mps", 0.0))) * 2.237)))
+        headline = getattr(inputs, "headline", "") or speed
+        hint = getattr(inputs, "hint", "") or ""
+        nxt = getattr(inputs, "next_line", "") or ""
+        canvas.coords(self._ids["speed"], pad, margin + int(8 * s))
+        canvas.itemconfigure(self._ids["speed"], text=speed, fill=TEXT, font=("Segoe UI", speed_size, "bold"))
+        canvas.coords(self._ids["headline"], pad + int(90 * s), margin + int(6 * s))
+        canvas.itemconfigure(self._ids["headline"], text=headline, fill=accent, font=("Segoe UI", head_size, "bold"))
+        canvas.coords(self._ids["hint"], pad + int(90 * s), margin + int(52 * s))
+        canvas.itemconfigure(self._ids["hint"], text=hint, fill=accent, font=("Segoe UI", small, "bold"))
+        bar_y = margin + int(84 * s)
+        bar_h = max(10, int(16 * s))
         bar_x = pad
-        bar_w = width - pad * 2
-        canvas.coords(self._ids["marker_bg"], bar_x, bar_y, bar_x + bar_w, bar_y + bar_h)
-        canvas.coords(
-            self._ids["marker"],
-            bar_x,
-            bar_y,
-            bar_x + bar_w * frame.marker_fill,
-            bar_y + bar_h,
-        )
-        canvas.coords(self._ids["marker_label"], bar_x + bar_w - 4, bar_y - int(2 * s))
-        canvas.itemconfigure(self._ids["marker_label"], text=frame.marker_label, font=("Segoe UI", small))
-        pedal_y = int(112 * s)
-        pedal_h = max(6, int(8 * s))
-        gap = int(10 * s)
-        half = (bar_w - gap) / 2
-        self._pedal("thr", bar_x, pedal_y, half, pedal_h, frame.throttle, "throttle", small)
-        self._pedal("brk", bar_x + half + gap, pedal_y, half, pedal_h, frame.brake, "brake", small)
-        canvas.coords(self._ids["move"], width - pad, height - int(4 * s))
-        canvas.itemconfigure(
-            self._ids["move"],
-            text="drag · scroll" if self._adjust else "",
-            font=("Segoe UI", small),
-        )
-
-    def _pedal(self, prefix: str, x: float, y: float, width: float, height: float, fraction: float, label: str, font: int) -> None:
-        assert self.canvas is not None
-        self.canvas.coords(self._ids[f"{prefix}_bg"], x, y, x + width, y + height)
-        self.canvas.coords(self._ids[prefix], x, y, x + width * fraction, y + height)
-        self.canvas.coords(self._ids[f"{prefix}_label"], x, y + height + int(2 * max(font / 9, 1)))
-        self.canvas.itemconfigure(self._ids[f"{prefix}_label"], text=label, font=("Segoe UI", font))
+        bar_w = width - pad - margin
+        fill = min(1.0, max(0.0, float(getattr(inputs, "bar_fill", 0.0))))
+        canvas.coords(self._ids["bar_bg"], bar_x, bar_y, bar_x + bar_w, bar_y + bar_h)
+        canvas.coords(self._ids["bar"], bar_x, bar_y, bar_x + bar_w * fill, bar_y + bar_h)
+        canvas.itemconfigure(self._ids["bar"], fill=accent)
+        guide = min(1.0, max(0.0, float(getattr(inputs, "brake_guide", 0.0))))
+        guide_y = bar_y + bar_h + int(8 * s)
+        canvas.coords(self._ids["guide_bg"], bar_x, guide_y, bar_x + bar_w, guide_y + max(6, int(8 * s)))
+        canvas.coords(self._ids["guide"], bar_x, guide_y, bar_x + bar_w * guide, guide_y + max(6, int(8 * s)))
+        canvas.coords(self._ids["next"], pad, height - margin - int(4 * s))
+        canvas.itemconfigure(self._ids["next"], text=nxt or getattr(inputs, "bar_label", ""), font=("Segoe UI", small))
+        canvas.coords(self._ids["move"], width - margin, height - margin)
+        canvas.itemconfigure(self._ids["move"], text="drag · scroll" if self._adjust else "", font=("Segoe UI", small))
+        state = (getattr(inputs, "phase", ""), headline, hint)
+        if state != self._logged_draw:
+            self._logged_draw = state
+            log_line(
+                f"overlay draw: phase={state[0]} headline={headline!r} hint={hint!r} "
+                f"speed={speed} pos={self.win.winfo_x()},{self.win.winfo_y()} size={width}x{height}"
+            )
 
     def _press(self, event) -> None:
         if not self.get_adjust() or self.win is None:
@@ -339,23 +351,78 @@ class GlobalHotkey:
         self._hwnd = None
 
 
-def _set_color_key(widget: tk.Misc) -> None:
-    try:
-        widget.attributes("-transparentcolor", KEY)
-    except tk.TclError:
-        return
-
-
 def _window_handle(widget: tk.Misc) -> int:
     widget.update_idletasks()
     return int(widget.winfo_id())
 
 
-def _set_click_through(widget: tk.Misc, enabled: bool) -> None:
+def _root_hwnd(widget: tk.Misc) -> int:
+    hwnd = _window_handle(widget)
     if os.name != "nt":
+        return hwnd
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    user32.GetAncestor.restype = ctypes.c_void_p
+    root = user32.GetAncestor(hwnd, 2)
+    return int(root or hwnd)
+
+
+def _primary_work(widget: tk.Misc) -> tuple[int, int, int, int]:
+    """Work area of the primary monitor, in the same pixels Tk uses."""
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
+
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, ctypes.c_uint]
+            user32.MonitorFromPoint.restype = ctypes.c_void_p
+            user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            user32.GetMonitorInfoW.restype = ctypes.c_bool
+            monitor = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                box = info.rcWork
+                return int(box.left), int(box.top), int(box.right), int(box.bottom)
+        except (OSError, AttributeError, tk.TclError, ValueError):
+            pass
+    return 0, 0, int(widget.winfo_screenwidth()), int(widget.winfo_screenheight())
+
+
+def bottom_center(widget: tk.Misc, width: int, height: int) -> tuple[int, int]:
+    left, _top, right, bottom = _primary_work(widget)
+    x = left + max(0, (right - left - width) // 2)
+    y = bottom - height - max(28, height // 6)
+    return int(x), int(y)
+
+
+def _dpi(widget: tk.Misc) -> int:
+    if os.name != "nt":
+        return 96
+    try:
+        ctypes.windll.user32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+        ctypes.windll.user32.GetDpiForWindow.restype = ctypes.c_uint
+        return int(ctypes.windll.user32.GetDpiForWindow(_root_hwnd(widget))) or 96
+    except (OSError, AttributeError, tk.TclError, ValueError):
+        return 96
+
+
+def _apply_layered(widget: tk.Misc, opacity: float, click_through: bool) -> None:
+    """Color-key the margins and keep the HUD opaque. Tk's -transparentcolor was not reaching the top-level HWND."""
+    if os.name != "nt":
+        try:
+            widget.attributes("-alpha", opacity)
+        except tk.TclError:
+            pass
         return
     try:
-        hwnd = _window_handle(widget)
+        hwnd = _root_hwnd(widget)
         user32 = ctypes.windll.user32
         get_long, set_long = _long_pair(user32)
         style = get_long(hwnd, -20)
@@ -364,11 +431,17 @@ def _set_click_through(widget: tk.Misc, enabled: bool) -> None:
         tool = 0x00000080
         noactivate = 0x08000000
         style |= layered | tool | noactivate
-        if enabled:
+        if click_through:
             style |= transparent
         else:
             style &= ~transparent
         set_long(hwnd, -20, style)
+        # #010203 stored as COLORREF 0x00bbggrr.
+        colorref = 0x00030201
+        alpha = int(max(0, min(255, round(opacity * 255))))
+        user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ubyte, ctypes.c_ulong]
+        user32.SetLayeredWindowAttributes.restype = ctypes.c_bool
+        user32.SetLayeredWindowAttributes(hwnd, colorref, alpha, 0x1 | 0x2)
     except (OSError, AttributeError, tk.TclError, ValueError):
         return
 
@@ -381,8 +454,11 @@ def _raise_top(widget: tk.Misc) -> None:
     if os.name != "nt":
         return
     try:
-        hwnd = _window_handle(widget)
+        hwnd = _root_hwnd(widget)
         user32 = ctypes.windll.user32
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
         user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
     except (OSError, AttributeError, tk.TclError, ValueError):
         return

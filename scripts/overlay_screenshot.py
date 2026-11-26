@@ -1,0 +1,80 @@
+"""Show the real overlay over a colored window and check the screenshot.
+
+The margins use the color key, so the background color must show through.
+The HUD must contain the BRAKE headline, not an empty rectangle.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+MAGENTA = "#ff00aa"
+
+
+def main() -> int:
+    import tkinter as tk
+
+    from PIL import ImageGrab
+
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.overlay import OverlayInputs
+    from lmu_voice_coach.overlay_window import OverlayWindow
+
+    path = Path(sys.argv[1] if len(sys.argv) > 1 else "overlay-shot.png")
+    root = tk.Tk()
+    root.title("overlay backdrop")
+    root.geometry("1200x700+0+0")
+    root.configure(bg=MAGENTA)
+    backdrop = tk.Frame(root, bg=MAGENTA, width=900, height=500)
+    backdrop.pack(fill="both", expand=True)
+    settings = Settings(overlay_enabled=True, overlay_opacity=1.0, overlay_scale=1.0, overlay_placed=True)
+    settings.overlay_x = 200
+    settings.overlay_y = 180
+    inputs = OverlayInputs(
+        speed_mps=50,
+        speed_unit="km/h",
+        phase="brake",
+        headline="BRAKE",
+        hint="→ 95",
+        next_line="",
+        bar_fill=1.0,
+        bar_label="BRAKE",
+        brake_guide=0.8,
+        accent="red",
+        corner_name="T3",
+    )
+    window = OverlayWindow(
+        root,
+        get_settings=lambda: settings,
+        get_inputs=lambda: inputs,
+        get_adjust=lambda: False,
+        on_move=lambda _x, _y: None,
+        on_scale=lambda _s: None,
+    )
+    window.set_visible(True)
+    root.update()
+    window.win.update()
+    root.after(400, root.quit)
+    root.mainloop()
+    x, y = window.win.winfo_rootx(), window.win.winfo_rooty()
+    width, height = window.win.winfo_width(), window.win.winfo_height()
+    image = ImageGrab.grab(bbox=(x, y, x + width, y + height))
+    image.save(path)
+    pixels = list(image.getdata())
+    magenta = sum(1 for r, g, b in pixels if r > 200 and g < 80 and b > 120)
+    red = sum(1 for r, g, b in pixels if r > 160 and r > g + 30 and r > b + 30)
+    print(f"overlay shot {path} size={image.size} magenta={magenta} red={red} pos={x},{y} {width}x{height}")
+    window.close()
+    root.destroy()
+    if magenta < 20:
+        print("color key did not show the background through the overlay margin", file=sys.stderr)
+        return 1
+    if red < 20:
+        print("HUD content was not drawn (no BRAKE-colored pixels)", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

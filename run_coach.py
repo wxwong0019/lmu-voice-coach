@@ -24,8 +24,24 @@ def _ensure_stdio() -> None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
 
 
+def _dpi_aware() -> None:
+    """Match the game's pixels before Tk creates a window."""
+    if os.name != "nt":
+        return
+    import ctypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            return
+
+
 def main() -> int:
     _ensure_stdio()
+    _dpi_aware()
     from lmu_voice_coach.__main__ import main as coach_main
 
     return coach_main()

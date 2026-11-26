@@ -157,6 +157,9 @@ class LogSpeaker:
         cue = as_cue(text)
         if not cue.text:
             return
+        if cue.kind == "beep":
+            self.lines.append("beep")
+            return
         # The log has no audio delay, so the line is spoken as it is queued.
         # The queue is still updated so tests can see what Windows would hold.
         self.queue.push(cue)
@@ -203,7 +206,16 @@ class SapiSpeaker:
             log_line(self.last_error)
 
     def say(self, text: Cue | str) -> None:
-        self.queue.push(text)
+        cue = as_cue(text)
+        if cue.kind == "beep":
+            try:
+                import winsound
+
+                winsound.Beep(880, 70)
+            except Exception:
+                log_line("beep")
+            return
+        self.queue.push(cue)
 
     def test(self) -> str:
         """Speak one line on the speech thread and wait until Speak returns."""

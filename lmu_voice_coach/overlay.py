@@ -79,6 +79,18 @@ class OverlayInputs:
     lap_elapsed_s: float | None = None
     reference_elapsed_s: float | None = None
     speed_unit: str = "km/h"
+    speed_mps: float = 0.0
+    lap_dist_m: float = 0.0
+    track_length_m: float = 0.0
+    learning: bool = False
+    phase: str = "learning"
+    headline: str = ""
+    hint: str = ""
+    next_line: str = ""
+    bar_fill: float = 0.0
+    bar_label: str = ""
+    brake_guide: float = 0.0
+    accent: str = "neutral"
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,27 +287,69 @@ def _lap_clock(samples, sample) -> tuple[float | None, float | None]:
 
 def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
     """Read the session once. Call this from the paint step, not from feed()."""
+    from .hud import estimate_cues, hud_state, points_from_corners
+
     last_tip = session.last_tip or ""
     age = None
     if sample is not None and last_tip:
         age = sample.t - session.last_tip_t
     unit = settings.speed_unit if settings.speed_unit in ("km/h", "mph") else "km/h"
-    if sample is None or sample.track_length_m <= 100 or not session.corners:
+    speed = 0.0 if sample is None else sample.speed_mps
+    dist = 0.0 if sample is None else sample.lap_dist_m
+    length = 0.0 if sample is None else sample.track_length_m
+    if session.corners:
+        session._hud_points = points_from_corners(session.corners)
+    elif sample is not None:
+        count = len(session.builder.samples)
+        if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_points", None):
+            session._hud_points = estimate_cues(session.builder.samples, sample.car)
+            session._hud_count = count
+    points = list(getattr(session, "_hud_points", None) or [])
+    learning = sample is not None and not session.corners and not points
+    state = hud_state(
+        speed_mps=speed,
+        lap_dist_m=dist,
+        length_m=length,
+        brake=0.0 if sample is None else sample.brake,
+        points=points,
+        unit=unit,
+        learning=learning or not points,
+    )
+    hud_fields = dict(
+        speed_mps=speed,
+        lap_dist_m=dist,
+        track_length_m=length,
+        learning=learning or not points,
+        phase=state.phase,
+        headline=state.headline,
+        hint=state.hint,
+        next_line=state.next_line,
+        bar_fill=state.bar_fill,
+        bar_label=state.bar_label,
+        brake_guide=state.brake_guide,
+        accent=state.accent,
+    )
+    if sample is None or sample.track_length_m <= 100 or not points:
         return OverlayInputs(
             last_tip=last_tip,
             last_tip_age_s=age,
             throttle=0.0 if sample is None else sample.throttle,
             brake=0.0 if sample is None else sample.brake,
             speed_unit=unit,
+            **hud_fields,
         )
-    picked = select_brake(session.corners, sample.lap_dist_m, sample.track_length_m)
+    picked = select_brake(session.corners, sample.lap_dist_m, sample.track_length_m) if session.corners else None
     if picked is None:
+        point = points[0]
         return OverlayInputs(
             last_tip=last_tip,
             last_tip_age_s=age,
+            corner_name=point.name,
+            target_speed_mps=point.target_mps,
             throttle=sample.throttle,
             brake=sample.brake,
             speed_unit=unit,
+            **hud_fields,
         )
     corner, distance = picked
     plan = session.plan.get(corner.index) if session.plan else None
@@ -324,4 +378,5 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         lap_elapsed_s=lap_elapsed,
         reference_elapsed_s=reference_elapsed,
         speed_unit=unit,
+        **hud_fields,
     )

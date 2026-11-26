@@ -62,12 +62,15 @@ class Store:
             "speed_unit",
             "call_target_speed",
             "cooldown_s",
+            "voice_calls",
+            "voice_beeps",
             "overlay_enabled",
             "overlay_x",
             "overlay_y",
             "overlay_scale",
             "overlay_opacity",
             "overlay_hotkey",
+            "overlay_placed",
         ):
             if name in raw:
                 setattr(settings, name, raw[name])
@@ -77,6 +80,12 @@ class Store:
             settings.speed_unit = "km/h"
         if not isinstance(settings.overlay_enabled, bool):
             settings.overlay_enabled = False
+        if not isinstance(settings.voice_calls, bool):
+            settings.voice_calls = True
+        if not isinstance(settings.voice_beeps, bool):
+            settings.voice_beeps = False
+        if not isinstance(settings.overlay_placed, bool):
+            settings.overlay_placed = False
         settings.overlay_x = clamp_position(settings.overlay_x, 80)
         settings.overlay_y = clamp_position(settings.overlay_y, 80)
         settings.overlay_scale = clamp_scale(settings.overlay_scale)
@@ -97,12 +106,15 @@ class Store:
                 "speed_unit": settings.speed_unit,
                 "call_target_speed": settings.call_target_speed,
                 "cooldown_s": settings.cooldown_s,
+                "voice_calls": bool(settings.voice_calls),
+                "voice_beeps": bool(settings.voice_beeps),
                 "overlay_enabled": bool(settings.overlay_enabled),
                 "overlay_x": int(settings.overlay_x),
                 "overlay_y": int(settings.overlay_y),
                 "overlay_scale": float(settings.overlay_scale),
                 "overlay_opacity": float(settings.overlay_opacity),
                 "overlay_hotkey": settings.overlay_hotkey,
+                "overlay_placed": bool(settings.overlay_placed),
             },
         )
 
