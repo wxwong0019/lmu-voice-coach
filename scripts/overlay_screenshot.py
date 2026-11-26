@@ -28,11 +28,13 @@ def main() -> int:
     root.title("overlay backdrop")
     root.geometry("1200x700+0+0")
     root.configure(bg=MAGENTA)
-    backdrop = tk.Frame(root, bg=MAGENTA, width=900, height=500)
+    root.attributes("-topmost", True)
+    backdrop = tk.Frame(root, bg=MAGENTA, width=1200, height=700)
     backdrop.pack(fill="both", expand=True)
+    root.update()
     settings = Settings(overlay_enabled=True, overlay_opacity=1.0, overlay_scale=1.0, overlay_placed=True)
-    settings.overlay_x = 200
-    settings.overlay_y = 180
+    settings.overlay_x = backdrop.winfo_rootx() + 80
+    settings.overlay_y = backdrop.winfo_rooty() + 80
     inputs = OverlayInputs(
         speed_mps=50,
         speed_unit="km/h",
@@ -55,22 +57,30 @@ def main() -> int:
         on_scale=lambda _s: None,
     )
     window.set_visible(True)
+    window.win.attributes("-topmost", True)
     root.update()
     window.win.update()
-    root.after(400, root.quit)
+    root.after(500, root.quit)
     root.mainloop()
     x, y = window.win.winfo_rootx(), window.win.winfo_rooty()
     width, height = window.win.winfo_width(), window.win.winfo_height()
     image = ImageGrab.grab(bbox=(x, y, x + width, y + height))
     image.save(path)
     pixels = list(image.getdata())
-    magenta = sum(1 for r, g, b in pixels if r > 200 and g < 80 and b > 120)
-    red = sum(1 for r, g, b in pixels if r > 160 and r > g + 30 and r > b + 30)
+    background = ImageGrab.grab(bbox=(backdrop.winfo_rootx() + 8, backdrop.winfo_rooty() + 8, backdrop.winfo_rootx() + 9, backdrop.winfo_rooty() + 9)).getpixel((0, 0))
     corner = pixels[0]
-    print(f"overlay shot {path} size={image.size} magenta={magenta} red={red} corner={corner} pos={x},{y} {width}x{height}")
+    red = sum(1 for r, g, b in pixels if r > 160 and r > g + 30 and r > b + 30)
+
+    def close(a, b) -> bool:
+        return all(abs(int(a[i]) - int(b[i])) < 40 for i in range(3))
+
+    print(
+        f"overlay shot {path} size={image.size} red={red} corner={corner} background={background} "
+        f"pos={x},{y} {width}x{height}"
+    )
     window.close()
     root.destroy()
-    if magenta < 20:
+    if not close(corner, background):
         print("color key did not show the background through the overlay margin", file=sys.stderr)
         return 1
     if red < 20:
