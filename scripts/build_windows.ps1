@@ -8,12 +8,9 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name LMUVoiceCoach `
-  --hidden-import pyttsx3.drivers `
-  --hidden-import pyttsx3.drivers.sapi5 `
-  --collect-submodules pyttsx3 `
-  --collect-submodules comtypes `
-  lmu_voice_coach/__main__.py
+# Entry is run_coach.py via LMUVoiceCoach.spec. Do not point PyInstaller at
+# lmu_voice_coach/__main__.py: relative imports crash in a frozen exe.
+python -m PyInstaller --noconfirm --clean LMUVoiceCoach.spec
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 if (Test-Path dist/LMUVoiceCoach-windows.zip) {

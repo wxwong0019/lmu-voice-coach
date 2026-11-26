@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 *.spec
+!LMUVoiceCoach.spec
 *.egg-info/
 .venv/
 venv/
