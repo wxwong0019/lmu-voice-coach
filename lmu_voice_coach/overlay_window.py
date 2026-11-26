@@ -28,7 +28,7 @@ BAR = "#2c333c"
 AHEAD = "#7dcea0"
 BEHIND = "#e07a5f"
 
-_DELTA_COLOR = {"ahead": AHEAD, "behind": BEHIND, "even": TEXT, "none": MUTED}
+_ACCENT = {"red": BRAKE, "green": GREEN, "amber": AMBER, "neutral": TEXT}
 
 
 def _size(scale: float) -> tuple[int, int]:
