@@ -414,21 +414,40 @@ def _dpi(widget: tk.Misc) -> int:
         return 96
 
 
+def _hwnd_chain(widget: tk.Misc) -> list[int]:
+    hwnd = _window_handle(widget)
+    found = []
+    if os.name != "nt":
+        return [hwnd]
+    user32 = ctypes.windll.user32
+    user32.GetParent.argtypes = [ctypes.c_void_p]
+    user32.GetParent.restype = ctypes.c_void_p
+    current = hwnd
+    while current and current not in found:
+        found.append(int(current))
+        parent = user32.GetParent(current)
+        current = int(parent or 0)
+    root = _root_hwnd(widget)
+    if root and root not in found:
+        found.append(root)
+    return found
+
+
 def _clip_to_card(widget: tk.Misc, margin: int, width: int, height: int) -> None:
     """Drop the color-key margin from the window so the game shows through even when layered color-key fails."""
     if os.name != "nt":
         return
     try:
-        hwnd = _root_hwnd(widget)
         gdi = ctypes.windll.gdi32
         user32 = ctypes.windll.user32
         gdi.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         gdi.CreateRectRgn.restype = ctypes.c_void_p
         user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
         user32.SetWindowRgn.restype = ctypes.c_int
-        region = gdi.CreateRectRgn(int(margin), int(margin), int(width - margin), int(height - margin))
-        if region:
-            user32.SetWindowRgn(hwnd, region, True)
+        for hwnd in _hwnd_chain(widget):
+            region = gdi.CreateRectRgn(int(margin), int(margin), int(width - margin), int(height - margin))
+            if region:
+                user32.SetWindowRgn(hwnd, region, True)
     except (OSError, AttributeError, tk.TclError, ValueError):
         return
 

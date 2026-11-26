@@ -66,7 +66,8 @@ def main() -> int:
     pixels = list(image.getdata())
     magenta = sum(1 for r, g, b in pixels if r > 200 and g < 80 and b > 120)
     red = sum(1 for r, g, b in pixels if r > 160 and r > g + 30 and r > b + 30)
-    print(f"overlay shot {path} size={image.size} magenta={magenta} red={red} pos={x},{y} {width}x{height}")
+    corner = pixels[0]
+    print(f"overlay shot {path} size={image.size} magenta={magenta} red={red} corner={corner} pos={x},{y} {width}x{height}")
     window.close()
     root.destroy()
     if magenta < 20:

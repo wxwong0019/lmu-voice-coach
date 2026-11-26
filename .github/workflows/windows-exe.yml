@@ -44,6 +44,7 @@ jobs:
         shell: pwsh
         run: python scripts/overlay_screenshot.py overlay-shot.png
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: overlay-screenshot
           path: overlay-shot.png
