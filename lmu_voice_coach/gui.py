@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .engine import Engine
+from .log import open_folder
 from .maps import normalise
 from .models import display_speed
 from .overlay import HOTKEYS, clamp_opacity, clamp_position, clamp_scale, normalise_hotkey
@@ -31,8 +32,8 @@ class CoachApp:
         self.root = tk.Tk()
         self.root.title("LMU Voice Coach")
         self.root.configure(bg=BG)
-        self.root.geometry("460x900")
-        self.root.minsize(400, 760)
+        self.root.geometry("500x1040")
+        self.root.minsize(420, 760)
         self._hotkey_at = 0.0
         self._build()
         self.overlay_win = OverlayWindow(
@@ -55,8 +56,15 @@ class CoachApp:
         outer.pack(fill="both", expand=True)
 
         tk.Label(outer, text="LMU Voice Coach", bg=BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        self.status = tk.Label(outer, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=420, justify="left")
-        self.status.pack(anchor="w", pady=(2, 8))
+        self.status = tk.Label(outer, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=460, justify="left")
+        self.status.pack(anchor="w", pady=(2, 4))
+        self.diag = tk.Text(
+            outer, height=8, bg=PANEL, fg=TEXT, font=("Consolas", 8),
+            wrap="word", relief="flat", highlightthickness=0,
+        )
+        self.diag.pack(fill="x", pady=(0, 6))
+        self.diag.configure(state="disabled")
+        self._diag_shown = ""
 
         board = tk.Frame(outer, bg=PANEL, padx=12, pady=10)
         board.pack(fill="x")
@@ -81,6 +89,8 @@ class CoachApp:
         self.mute_btn.pack(side="left", padx=6)
         tk.Button(buttons, text="Demo", command=lambda: self.engine.play_demo("reference", 40), bg=PANEL, fg=TEXT, relief="flat", padx=10).pack(side="left")
         tk.Button(buttons, text="Beginner demo", command=lambda: self.engine.play_demo("beginner", 8), bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
+        tk.Button(buttons, text="Test voice", command=self._test_voice, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left")
+        tk.Button(buttons, text="Open log folder", command=self._open_log, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
 
         opts = tk.Frame(outer, bg=BG)
         opts.pack(fill="x", pady=(4, 4))
@@ -225,6 +235,22 @@ class CoachApp:
     def _overlay_scaled(self, scale: float) -> None:
         self.overlay_size.set(int(round(clamp_scale(scale) * 100)))
 
+    def _test_voice(self) -> None:
+        line = self.engine.speaker.test()
+        self.status.configure(text=line)
+
+    def _open_log(self) -> None:
+        open_folder(self.engine.store.root)
+
+    def _show_diagnostics(self, text: str) -> None:
+        if text == self._diag_shown:
+            return
+        self._diag_shown = text
+        self.diag.configure(state="normal")
+        self.diag.delete("1.0", "end")
+        self.diag.insert("1.0", text)
+        self.diag.configure(state="disabled")
+
     def _toggle_run(self) -> None:
         self.engine.settings.coaching = not self.engine.settings.coaching
         self.start_btn.configure(text="Start" if not self.engine.settings.coaching else "Stop")
@@ -239,6 +265,7 @@ class CoachApp:
         snap = self.engine.copy_snapshot()
         unit = self.engine.settings.speed_unit
         self.status.configure(text=snap.status)
+        self._show_diagnostics((snap.voice_line + "\n" + snap.diagnostics).strip())
         self.speed.configure(text=str(display_speed(snap.speed_mps, unit)))
         self.unit.configure(text=unit)
         self.gear.configure(text=snap.gear)

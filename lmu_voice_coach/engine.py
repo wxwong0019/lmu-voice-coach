@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from .coach import CoachSession
 from .maps import write_corner_svg
 from .models import Cue, Settings, display_speed
+from .log import log_line
 from .overlay import OverlayInputs, cumulative_time, gather_overlay
 from .replay import ReplayClock, beginner_samples, demo_samples
 from .store import Store
@@ -41,6 +42,8 @@ class Snapshot:
     replay: bool = False
     summary_path: str = ""
     overlay: OverlayInputs = field(default_factory=OverlayInputs)
+    diagnostics: str = ""
+    voice_line: str = ""
 
 
 def _gear_label(gear: int) -> str:
@@ -66,6 +69,7 @@ class Engine:
         self._loaded_key = ""
         self._saved_laps = -1
         self._last_status = ""
+        self._last_diagnostics = ""
         self._cum_id: int | None = None
         self._cum: list[float] | None = None
         self.session_dir = store.sessions / time.strftime("%Y%m%d_%H%M%S")
@@ -154,6 +158,7 @@ class Engine:
                 self._last_status = status
                 self._log(status)
             self._paint(sample, status, connected, phrases)
+            self._log_diagnostics()
             with self._lock:
                 completed = self.session.laps_completed
             if completed != self._saved_laps:
@@ -219,8 +224,12 @@ class Engine:
             snap.map_cur = list(self.session.map_cur)
             snap.map_title = self.session.map_title
             snap.summary_path = str(self.session_dir / "summary.txt")
+            snap.diagnostics = self.source.diagnostic_text()
+            snap.voice_line = self._voice_line()
             if phrases:
                 snap.last_tip = phrases[-1].text
+            if sample is None and self.settings.overlay_enabled:
+                snap.overlay = OverlayInputs(last_tip=status or "Waiting for a driving sample")
             if sample is not None:
                 snap.speed_mps = sample.speed_mps
                 snap.gear = _gear_label(sample.gear)
@@ -268,7 +277,23 @@ class Engine:
                 replay=snap.replay,
                 summary_path=snap.summary_path,
                 overlay=snap.overlay,
+                diagnostics=snap.diagnostics,
+                voice_line=snap.voice_line,
             )
+
+    def _voice_line(self) -> str:
+        name = getattr(self.speaker, "backend_name", "log")
+        error = getattr(self.speaker, "last_error", "")
+        if error:
+            return f"Voice: {name} — {error}"
+        return f"Voice: {name}"
+
+    def _log_diagnostics(self) -> None:
+        text = self.snapshot.voice_line + "\n" + self.snapshot.diagnostics
+        if text == self._last_diagnostics:
+            return
+        self._last_diagnostics = text
+        self._log(text.replace("\n", " | "))
 
     def copy_overlay(self) -> OverlayInputs:
         """The overlay polls this on its own timer. It does not copy the map."""
@@ -288,12 +313,7 @@ class Engine:
         return self._cum
 
     def _log(self, text: str) -> None:
-        try:
-            path = self.store.root / "coach.log"
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(time.strftime("%H:%M:%S") + " " + text + "\n")
-        except OSError:
-            return
+        log_line(text, self.store.root)
 
     def _flush_summary(self) -> None:
         with self._lock:

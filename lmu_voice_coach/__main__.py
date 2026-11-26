@@ -55,8 +55,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--demo-beginner", action="store_true", help="Replay a synthetic first-lap braking lesson.")
     parser.add_argument("--replay", type=Path, help="Replay a recorded telemetry JSON file.")
     parser.add_argument("--text-only", action="store_true", help="Print tips. Do not open the window.")
+    parser.add_argument("--test-voice", action="store_true", help="Speak one line and print which voice backend worked.")
     parser.add_argument("--version", action="version", version=f"LMU Voice Coach {__version__}")
     args = parser.parse_args(argv)
+
+    if args.test_voice:
+        from .speech import run_voice_check
+
+        return run_voice_check()
 
     # --text-only prints and exits. Anything else opens the window, including
     # --demo, --demo-beginner and --replay so a file can play in the GUI.

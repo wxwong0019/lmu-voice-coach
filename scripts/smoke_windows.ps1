@@ -2,7 +2,9 @@
 # prints a traceback. Used by the windows-latest job.
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Exe
+    [string]$Exe,
+    [string]$Arguments = "--version",
+    [string]$Require = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,7 +15,7 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $Exe
-$psi.Arguments = "--version"
+$psi.Arguments = $Arguments
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
@@ -26,7 +28,7 @@ $stderrTask = $proc.StandardError.ReadToEndAsync()
 if (-not $proc.WaitForExit(90000)) {
     try { $proc.Kill() } catch { }
     try { $proc.WaitForExit() } catch { }
-    Write-Error "LMUVoiceCoach.exe --version did not exit within 90 seconds"
+    Write-Error "LMUVoiceCoach.exe $Arguments did not exit within 90 seconds"
 }
 # The timed wait can return before redirected readers finish and ExitCode is set.
 $proc.WaitForExit() | Out-Null
@@ -48,10 +50,13 @@ if ($stderr) {
 
 $combined = "$stdout`n$stderr"
 if ($combined -match "Traceback \(most recent call last\)") {
-    Write-Error "LMUVoiceCoach.exe --version printed a traceback"
+    Write-Error "LMUVoiceCoach.exe $Arguments printed a traceback"
 }
 if ($code -ne 0) {
-    Write-Error "LMUVoiceCoach.exe --version exited $code"
+    Write-Error "LMUVoiceCoach.exe $Arguments exited $code"
+}
+if ($Require -and ($combined -notmatch $Require)) {
+    Write-Error "LMUVoiceCoach.exe $Arguments did not report: $Require"
 }
 
 Write-Host "Smoke test passed"

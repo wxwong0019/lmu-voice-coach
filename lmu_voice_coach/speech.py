@@ -1,7 +1,10 @@
-"""Offline speech. Windows uses SAPI through pyttsx3. Everywhere else, log lines.
+"""Offline speech. Windows speaks through SAPI. Everywhere else, log lines.
 
 The queue keeps a lap callout and a corner tip together. A corner tip is
 dropped only once that corner's brake point is behind the car.
+
+Windows tries comtypes, then pywin32, then PowerShell System.Speech. A failed
+backend is written to coach.log. It is not replaced by silence.
 """
 
 from __future__ import annotations
@@ -9,7 +12,10 @@ from __future__ import annotations
 import sys
 import threading
 
+from .log import log_line
 from .models import Cue
+from .store import default_data_dir
+from .voice_backends import comtypes_cache_dir, open_speech_backend
 
 
 _PRIORITY = {"lap": 0, "warning": 1, "corner": 2, "other": 3}
@@ -130,6 +136,9 @@ class SpeechQueue:
 class LogSpeaker:
     """Keeps the lines that would have been spoken. Used off Windows and in tests."""
 
+    backend_name = "log"
+    last_error = ""
+
     def __init__(self) -> None:
         self.lines: list[str] = []
         self.volume = 0.9
@@ -137,6 +146,12 @@ class LogSpeaker:
         self.voice_id = ""
         self.voices = [("", "Default")]
         self.queue = SpeechQueue()
+
+    def test(self) -> str:
+        self.say("Voice check. LMU Voice Coach.")
+        line = "speech backend: log"
+        log_line(line)
+        return line
 
     def say(self, text: Cue | str) -> None:
         cue = as_cue(text)
@@ -171,18 +186,31 @@ class SapiSpeaker:
         self.volume = 0.9
         self.rate = 170
         self.voice_id = ""
-        self.voices: list[tuple[str, str]] = []
+        self.voices: list[tuple[str, str]] = [("", "Default")]
         self.queue = SpeechQueue()
+        self.backend_name = "none"
+        self.last_error = ""
+        self._backend = None
         self._ready = threading.Event()
-        self._error = ""
         self._thread = threading.Thread(target=self._run, name="lmu-voice", daemon=True)
         self._thread.start()
-        self._ready.wait(timeout=8.0)
-        if self._error:
-            raise RuntimeError(self._error)
+        self._ready.wait(timeout=15.0)
+        if not self._ready.is_set() and not self.last_error:
+            self.last_error = "speech init has not finished"
+            log_line(self.last_error)
 
     def say(self, text: Cue | str) -> None:
         self.queue.push(text)
+
+    def test(self) -> str:
+        if self._backend is None:
+            line = f"speech backend: none ({self.last_error or 'not ready'})"
+            log_line(line)
+            return line
+        self.say("Voice check. LMU Voice Coach.")
+        line = f"speech backend: {self.backend_name}"
+        log_line(line)
+        return line
 
     def set_position(self, dist_m: float, length_m: float) -> None:
         self.queue.set_position(dist_m, length_m)
@@ -200,39 +228,78 @@ class SapiSpeaker:
         self.queue.close()
 
     def _run(self) -> None:
+        cache = comtypes_cache_dir(default_data_dir())
         try:
-            import pyttsx3
-
-            engine = pyttsx3.init()
-            found = []
-            for voice in engine.getProperty("voices") or []:
-                found.append((getattr(voice, "id", ""), getattr(voice, "name", "Voice")))
-            self.voices = found or [("", "Default")]
-        except Exception as exc:  # pragma: no cover - depends on the Windows SAPI install
-            self._error = str(exc)
+            self._backend = open_speech_backend(cache, log_line)
+            self.backend_name = self._backend.name
+            self.voices = self._backend.voices() or [("", "Default")]
+            self.last_error = ""
+        except Exception as exc:
+            self._backend = None
+            self.backend_name = "none"
+            self.last_error = str(exc)
             self.voices = [("", "Default")]
-            self._ready.set()
-            return
+            log_line(f"speech init failed: {exc}")
         self._ready.set()
+        if self._backend is None:
+            return
         while True:
             cue = self.queue.pop()
             if cue is None:
                 break
+            self._speak(cue.text)
+
+    def _speak(self, text: str) -> None:
+        if self._backend is None:
+            log_line(f"speech speak failed: no backend ({self.last_error})")
+            return
+        try:
+            self._backend.speak(text, self.rate, self.volume, self.voice_id)
+            self.last_error = ""
+        except Exception as exc:
+            self.last_error = str(exc)
+            log_line(f"speech speak failed ({self.backend_name}): {exc}")
+            self._try_later_backends(text)
+
+    def _try_later_backends(self, text: str) -> None:
+        from .voice_backends import BACKEND_ORDER, BUILDERS
+
+        if self.backend_name not in BACKEND_ORDER:
+            return
+        start = BACKEND_ORDER.index(self.backend_name) + 1
+        cache = comtypes_cache_dir(default_data_dir())
+        for name in BACKEND_ORDER[start:]:
             try:
-                engine.setProperty("volume", self.volume)
-                engine.setProperty("rate", self.rate)
-                if self.voice_id:
-                    engine.setProperty("voice", self.voice_id)
-                engine.say(cue.text)
-                engine.runAndWait()
-            except Exception:
+                voice = BUILDERS[name](cache)
+                voice.speak(text, self.rate, self.volume, self.voice_id)
+            except Exception as exc:
+                log_line(f"{name} failed: {exc}")
                 continue
+            self._backend = voice
+            self.backend_name = name
+            self.voices = voice.voices() or self.voices
+            self.last_error = ""
+            log_line(f"speech backend: {name}")
+            return
 
 
 def make_speaker():
     if sys.platform == "win32":
-        try:
-            return SapiSpeaker()
-        except Exception:
-            return LogSpeaker()
+        return SapiSpeaker()
     return LogSpeaker()
+
+
+def run_voice_check() -> int:
+    """Speak one line and print which backend worked. Exit 1 when every backend fails."""
+    cache = comtypes_cache_dir(default_data_dir())
+    try:
+        voice = open_speech_backend(cache, log_line, speak_check="Voice check. LMU Voice Coach.")
+    except Exception as exc:
+        line = f"speech backend: none ({exc})"
+        log_line(line)
+        print(line)
+        return 1
+    line = f"speech backend: {voice.name}"
+    print(line)
+    voice.close()
+    return 0

@@ -15,10 +15,13 @@ def _blob(struct) -> bytes:
 
 
 def test_lmu_layout_size_matches_the_published_mapping():
-    # Size of the Nov 2026 pyLMUSharedMemory / S397 SharedMemoryInterface map.
+    # S397 SharedMemoryInterface, pack 4, as checked by community readers
+    # (KoDriver / ApexTrace): 324820 bytes, scoring at 1632, telemetry at 128464.
     assert ctypes.sizeof(LMUObjectOut) == 324820
     assert LMU_SIZE == 324820
     assert ctypes.sizeof(LMUVehicleTelemetry) == 1888
+    assert LMUObjectOut.scoring.offset == 1632
+    assert LMUObjectOut.telemetry.offset == 128464
 
 
 def test_parse_lmu_player_car_including_line_and_slip():

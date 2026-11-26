@@ -5,6 +5,7 @@ Set-Location (Resolve-Path (Join-Path $PSScriptRoot ".."))
 
 python -m pip install --upgrade pip
 python -m pip install -r requirements-dev.txt
+python -m pip install "pywin32>=306"
 python -m pytest -q
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -35,6 +35,10 @@ from .rf2_layout import (
 
 LMU_NAME = "LMU_Data"
 LMU_SIZE = ctypes.sizeof(LMUObjectOut)
+
+# Published from the S397 SharedMemoryInterface used by LMU 1.x (pack 4).
+LMU_SCORING_OFFSET = 1632
+LMU_TELEMETRY_OFFSET = 128464
 RF2_TELEMETRY_SIZE = ctypes.sizeof(RF2Telemetry)
 RF2_SCORING_SIZE = ctypes.sizeof(RF2Scoring)
 
@@ -436,11 +440,93 @@ class _Mapping:
 
 @dataclass
 class MapProbe:
-    """What open_named_mapping found. ``state`` is ok, missing, or short."""
+    """What open_named_mapping found. ``state`` is ok, missing, short, or denied."""
 
     mapping: _Mapping | None
     size: int
     state: str
+    win_error: int = 0
+
+
+_WIN_ERROR_NAMES = {
+    0: "OK",
+    2: "FILE_NOT_FOUND",
+    5: "ACCESS_DENIED",
+    6: "INVALID_HANDLE",
+    161: "BAD_PATHNAME",
+}
+
+
+def windows_error_label(code: int) -> str:
+    name = _WIN_ERROR_NAMES.get(int(code), "")
+    return f"{int(code)} ({name})" if name else str(int(code))
+
+
+def lmu_map_candidates() -> list[str]:
+    """Bare name, then the Local and Global namespaces. Same object, different open path."""
+    return [LMU_NAME, "Local\\" + LMU_NAME, "Global\\" + LMU_NAME]
+
+
+def rf2_map_pairs() -> list[tuple[str, str]]:
+    telemetry = TELEMETRY_NAME
+    scoring = SCORING_NAME
+    return [
+        (telemetry, scoring),
+        ("Local\\" + telemetry, "Local\\" + scoring),
+        ("Global\\" + telemetry, "Global\\" + scoring),
+    ]
+
+
+def format_map_attempt(name: str, state: str, size: int, win_error: int) -> str:
+    return f"{name}: {state}, {size} bytes, Windows error {windows_error_label(win_error)}"
+
+
+def format_diagnostics(
+    rest: bool,
+    elevated: bool,
+    attempts: list[tuple[str, str, int, int]],
+    version: int | None,
+    scoring_updates: int | None,
+    telemetry_updates: int | None,
+    scoring_changing: bool,
+    telemetry_changing: bool,
+    install_path: str,
+    plugins: str,
+) -> str:
+    """Text for the diagnostics panel and coach.log."""
+    lines = [
+        f"REST API port 6397: {'yes' if rest else 'no'}",
+        f"Elevated: {'yes' if elevated else 'no'}",
+        f"LMU install: {install_path or 'not found'}",
+        plugins,
+    ]
+    if version is None:
+        lines.append("Update counters: no map open")
+    else:
+        scoring_word = "changing" if scoring_changing else "not changing"
+        telemetry_word = "changing" if telemetry_changing else "not changing"
+        lines.append(
+            f"Update counters: version {version}, "
+            f"scoring {scoring_updates} ({scoring_word}), "
+            f"telemetry {telemetry_updates} ({telemetry_word})"
+        )
+    lines.append("Maps:")
+    if not attempts:
+        lines.append("  (not probed yet)")
+    for name, state, size, win_error in attempts:
+        lines.append("  " + format_map_attempt(name, state, size, win_error))
+    if rest and not any(state == "ok" for _name, state, _size, _error in attempts):
+        lines.append(
+            "The game is running but no driving map is open. "
+            "Turn on Settings, Gameplay, Enable Plugins, then fully quit and relaunch Le Mans Ultimate. "
+            "LMU_Data needs no extra DLL. A plugin DLL also needs \" Enabled\": 1 in CustomPluginVariables.json."
+        )
+    if any(error == 5 for _name, _state, _size, error in attempts):
+        lines.append(
+            "Windows error 5 (ACCESS_DENIED) means the coach and the game are not the same privilege. "
+            "Do not run LMUVoiceCoach.exe as administrator unless the game is too."
+        )
+    return "\n".join(lines)
 
 
 def probe_named_mapping(name: str, expected: int) -> MapProbe:
@@ -499,28 +585,35 @@ def _probe_windows(name: str, expected: int) -> MapProbe:
     kernel32.VirtualQuery.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
     kernel32.VirtualQuery.restype = ctypes.c_size_t
     FILE_MAP_READ = 0x0004
+    kernel32.SetLastError.argtypes = (ctypes.c_ulong,)
+    kernel32.SetLastError(0)
     handle = kernel32.OpenFileMappingW(FILE_MAP_READ, False, name)
     if not handle:
-        return MapProbe(None, 0, "missing")
+        error = int(ctypes.get_last_error())
+        state = "denied" if error == 5 else "missing"
+        return MapProbe(None, 0, state, error)
+    kernel32.SetLastError(0)
     address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, expected)
     if address:
         array = (ctypes.c_ubyte * expected).from_address(address)
+        size = _mapped_region_size(kernel32, address) or expected
 
         def close() -> None:
             kernel32.UnmapViewOfFile(address)
             kernel32.CloseHandle(handle)
 
-        return MapProbe(_Mapping(memoryview(array), close), expected, "ok")
+        return MapProbe(_Mapping(memoryview(array), close), size, "ok", 0)
+    view_error = int(ctypes.get_last_error())
     # The requested view did not fit. Map the whole object and measure it.
     address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0)
     if not address:
         kernel32.CloseHandle(handle)
-        return MapProbe(None, 0, "missing")
+        return MapProbe(None, 0, "missing", view_error)
     size = _mapped_region_size(kernel32, address)
     if size < expected:
         kernel32.UnmapViewOfFile(address)
         kernel32.CloseHandle(handle)
-        return MapProbe(None, size, "short")
+        return MapProbe(None, size, "short", 0)
     view_size = expected
     array = (ctypes.c_ubyte * view_size).from_address(address)
 
@@ -528,7 +621,7 @@ def _probe_windows(name: str, expected: int) -> MapProbe:
         kernel32.UnmapViewOfFile(address)
         kernel32.CloseHandle(handle)
 
-    return MapProbe(_Mapping(memoryview(array), close_full), size, "ok")
+    return MapProbe(_Mapping(memoryview(array), close_full), size, "ok", 0)
 
 
 def _mapped_region_size(kernel32, address) -> int:
@@ -563,12 +656,22 @@ class LiveSource:
         self._score = None
         self._kind = ""
         self._next_probe = 0.0
+        self._next_survey = 0.0
         self._rest_checked = 0.0
         self._rest_up = False
         self._plugin_note = ""
         self.smoother = DistanceSmoother()
         self._bad_frames = 0
         self._short_detail = ""
+        self._attempts: list[tuple[str, str, int, int]] = []
+        self._version: int | None = None
+        self._scoring_updates: int | None = None
+        self._telemetry_updates: int | None = None
+        self._scoring_changing = False
+        self._telemetry_changing = False
+        self._install_path = ""
+        self._plugins = "CustomPluginVariables.json: not checked yet"
+        self._install_checked = 0.0
 
     def close(self) -> None:
         for mapping in (self._lmu, self._tel, self._score):
@@ -584,6 +687,11 @@ class LiveSource:
         if self._kind in ("", "short") and now >= self._next_probe:
             self._try_connect()
             self._next_probe = now + 1.0
+        elif self._kind not in ("", "short") and now >= self._next_survey:
+            self._refresh_survey()
+            self._next_survey = now + 2.0
+        if self._kind == "lmu" and self._lmu is not None:
+            self._note_counters(self._lmu.data)
         if self._kind == "short":
             result = LiveRead(False, LMU_NAME, self._short_detail, None, False)
         elif self._kind == "lmu" and self._lmu is not None:
@@ -607,36 +715,122 @@ class LiveSource:
             result.detail = result.detail + " " + self._plugin_note
         return result
 
+    def _record(self, name: str, probe: MapProbe) -> None:
+        self._attempts.append((name, probe.state, probe.size, probe.win_error))
+
+    def _survey(self) -> list[tuple[str, MapProbe]]:
+        found: list[tuple[str, MapProbe]] = []
+        self._attempts = []
+        for name in lmu_map_candidates():
+            probe = probe_named_mapping(name, LMU_SIZE)
+            self._record(name, probe)
+            found.append((name, probe))
+        for telemetry_name, scoring_name in rf2_map_pairs():
+            telemetry = probe_named_mapping(telemetry_name, RF2_TELEMETRY_SIZE)
+            scoring = probe_named_mapping(scoring_name, RF2_SCORING_SIZE)
+            self._record(telemetry_name, telemetry)
+            self._record(scoring_name, scoring)
+            found.append((telemetry_name, telemetry))
+            found.append((scoring_name, scoring))
+        return found
+
+    def _close_probes(self, found: list[tuple[str, MapProbe]], keep: set[int]) -> None:
+        for index, (_name, probe) in enumerate(found):
+            if index in keep or probe.mapping is None:
+                continue
+            probe.mapping.close()
+            probe.mapping = None
+
     def _try_connect(self) -> None:
         self.close()
         self._short_detail = ""
-        lmu = probe_named_mapping(LMU_NAME, LMU_SIZE)
-        if lmu.state == "short":
-            self._kind = "short"
-            self._short_detail = layout_smaller_message(lmu.size)
-            return
-        if lmu.state == "ok" and lmu.mapping is not None:
-            self._lmu = lmu.mapping
+        found = self._survey()
+        lmu = [(index, probe) for index, (name, probe) in enumerate(found) if name.endswith("LMU_Data")]
+        opened = next((item for item in lmu if item[1].state == "ok" and item[1].mapping is not None), None)
+        if opened is not None:
+            index, probe = opened
+            self._lmu = probe.mapping
             self._kind = "lmu"
-            self._note_plugins(lmu.mapping.data)
+            self._note_plugins(probe.mapping.data)
+            self._note_counters(probe.mapping.data)
+            self._close_probes(found, {index})
             return
-        tel = probe_named_mapping(TELEMETRY_NAME, RF2_TELEMETRY_SIZE)
-        score = probe_named_mapping(SCORING_NAME, RF2_SCORING_SIZE)
-        if tel.state == "ok" and score.state == "ok" and tel.mapping is not None and score.mapping is not None:
-            self._tel = tel.mapping
-            self._score = score.mapping
-            self._kind = "rf2"
-            return
-        if tel.state == "short" or score.state == "short":
+        short = next((probe for _index, probe in lmu if probe.state == "short"), None)
+        if short is not None:
             self._kind = "short"
-            actual = tel.size if tel.state == "short" else score.size
-            self._short_detail = (
-                "The shared-memory plugin is open but the layout is smaller than expected "
-                f"({actual} bytes). Update the plugin, or remove extra copies and use LMU_Data."
-            )
-        for probed in (tel, score):
-            if probed.mapping is not None:
-                probed.mapping.close()
+            self._short_detail = layout_smaller_message(short.size)
+            self._close_probes(found, set())
+            return
+        pairs = rf2_map_pairs()
+        # The survey stored telemetry then scoring for each pair, after the LMU names.
+        offset = len(lmu_map_candidates())
+        for pair_index, (_telemetry_name, _scoring_name) in enumerate(pairs):
+            telemetry_index = offset + pair_index * 2
+            scoring_index = telemetry_index + 1
+            telemetry = found[telemetry_index][1]
+            scoring = found[scoring_index][1]
+            if (
+                telemetry.state == "ok"
+                and scoring.state == "ok"
+                and telemetry.mapping is not None
+                and scoring.mapping is not None
+            ):
+                self._tel = telemetry.mapping
+                self._score = scoring.mapping
+                self._kind = "rf2"
+                self._close_probes(found, {telemetry_index, scoring_index})
+                return
+            if telemetry.state == "short" or scoring.state == "short":
+                self._kind = "short"
+                actual = telemetry.size if telemetry.state == "short" else scoring.size
+                self._short_detail = (
+                    "The shared-memory plugin is open but the layout is smaller than expected "
+                    f"({actual} bytes). Update the plugin, or remove extra copies and use LMU_Data."
+                )
+                self._close_probes(found, set())
+                return
+        self._close_probes(found, set())
+
+    def _refresh_survey(self) -> None:
+        found = self._survey()
+        self._close_probes(found, set())
+
+    def _note_counters(self, buf) -> None:
+        version, scoring, telemetry = read_lmu_counters(buf)
+        self._scoring_changing = self._scoring_updates is not None and scoring != self._scoring_updates
+        self._telemetry_changing = self._telemetry_updates is not None and telemetry != self._telemetry_updates
+        self._version = version
+        self._scoring_updates = scoring
+        self._telemetry_updates = telemetry
+
+    def diagnostic_text(self) -> str:
+        now = time.monotonic()
+        if now - self._install_checked > 30.0:
+            self._install_checked = now
+            self._refresh_install()
+        return format_diagnostics(
+            rest=self._rest_up,
+            elevated=process_is_elevated(),
+            attempts=list(self._attempts),
+            version=self._version,
+            scoring_updates=self._scoring_updates,
+            telemetry_updates=self._telemetry_updates,
+            scoring_changing=self._scoring_changing,
+            telemetry_changing=self._telemetry_changing,
+            install_path=self._install_path,
+            plugins=self._plugins,
+        )
+
+    def _refresh_install(self) -> None:
+        from .install_info import describe_plugin_file, find_lmu_install, plugin_variables_path
+
+        install = find_lmu_install()
+        if install is None:
+            self._install_path = ""
+            self._plugins = describe_plugin_file(None)
+            return
+        self._install_path = str(install)
+        self._plugins = describe_plugin_file(plugin_variables_path(install))
 
     def _note_plugins(self, buf) -> None:
         from .lmu_layout import LMUPathData
@@ -656,9 +850,33 @@ class LiveSource:
         if self._rest_up:
             detail = (
                 FAILED_TO_INIT
-                + " The game looks like it is running (local port 6397 answers) "
-                "but the driving data is not published yet."
+                + " The game is running (port 6397 answers) but no driving map is open. "
+                + "Turn on Settings, Gameplay, Enable Plugins, then fully quit and relaunch Le Mans Ultimate. "
+                + "LMU_Data needs no extra DLL."
             )
         else:
-            detail = FAILED_TO_INIT
+            detail = FAILED_TO_INIT + " No shared-memory map is open yet."
+        if any(error == 5 for _name, _state, _size, error in self._attempts):
+            detail += " Windows error 5 (ACCESS_DENIED): do not run the coach as administrator unless the game is too."
         return LiveRead(False, "", detail, None, False)
+
+
+def process_is_elevated() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def read_lmu_counters(buf: bytes | memoryview) -> tuple[int, int, int]:
+    """Game version plus the scoring and telemetry update counters from LMU_Data."""
+    from .lmu_layout import LMUEvent, LMUGeneric
+
+    base = LMUObjectOut.generic.offset
+    version = int.from_bytes(bytes(buf[base + LMUGeneric.gameVersion.offset :][:4]), "little", signed=True)
+    events = base + LMUGeneric.events.offset
+    scoring = int.from_bytes(bytes(buf[events + LMUEvent.SME_UPDATE_SCORING.offset :][:4]), "little")
+    telemetry = int.from_bytes(bytes(buf[events + LMUEvent.SME_UPDATE_TELEMETRY.offset :][:4]), "little")
+    return version, scoring, telemetry

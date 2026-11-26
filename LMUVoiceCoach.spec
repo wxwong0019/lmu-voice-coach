@@ -3,21 +3,32 @@
 
 from PyInstaller.utils.hooks import collect_submodules
 
+extra = [
+    "pyttsx3.drivers",
+    "pyttsx3.drivers.sapi5",
+    "pyttsx3.drivers.dummy",
+    "comtypes.client",
+    "comtypes.client._generate",
+    "comtypes.client._code_cache",
+    "comtypes.stream",
+    "win32com",
+    "win32com.client",
+    "pythoncom",
+    "pywintypes",
+    "tkinter",
+    "tkinter.ttk",
+    "tkinter.font",
+]
+try:
+    extra += collect_submodules("win32com")
+except Exception:
+    pass
 hiddenimports = sorted(
     set(
         collect_submodules("lmu_voice_coach")
         + collect_submodules("pyttsx3")
         + collect_submodules("comtypes")
-        + [
-            "pyttsx3.drivers",
-            "pyttsx3.drivers.sapi5",
-            "pyttsx3.drivers.dummy",
-            "comtypes.client",
-            "comtypes.stream",
-            "tkinter",
-            "tkinter.ttk",
-            "tkinter.font",
-        ]
+        + extra
     )
 )
 

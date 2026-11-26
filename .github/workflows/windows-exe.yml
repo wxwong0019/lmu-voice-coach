@@ -40,7 +40,9 @@ jobs:
         run: |
           $dest = Join-Path $env:RUNNER_TEMP "lmu-smoke"
           Expand-Archive -Path dist/LMUVoiceCoach-windows.zip -DestinationPath $dest -Force
-          powershell -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -Exe (Join-Path $dest "LMUVoiceCoach.exe")
+          $exe = Join-Path $dest "LMUVoiceCoach.exe"
+          powershell -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -Exe $exe -Arguments "--version"
+          powershell -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -Exe $exe -Arguments "--test-voice" -Require "speech backend: (comtypes|pywin32|powershell)"
       - uses: actions/upload-artifact@v4
         with:
           name: LMUVoiceCoach-windows
