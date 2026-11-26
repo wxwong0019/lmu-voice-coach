@@ -15,7 +15,7 @@ import threading
 from .log import log_line
 from .models import Cue
 from .store import default_data_dir
-from .voice_backends import comtypes_cache_dir, open_speech_backend
+from .voice_backends import TEST_PHRASE, comtypes_cache_dir, open_speech_backend
 
 
 _PRIORITY = {"lap": 0, "warning": 1, "corner": 2, "other": 3}
@@ -192,6 +192,9 @@ class SapiSpeaker:
         self.last_error = ""
         self._backend = None
         self._ready = threading.Event()
+        self._sync_event: threading.Event | None = None
+        self._sync_phrase = ""
+        self._sync_line = ""
         self._thread = threading.Thread(target=self._run, name="lmu-voice", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=15.0)
@@ -203,14 +206,22 @@ class SapiSpeaker:
         self.queue.push(text)
 
     def test(self) -> str:
+        """Speak one line on the speech thread and wait until Speak returns."""
         if self._backend is None:
             line = f"speech backend: none ({self.last_error or 'not ready'})"
             log_line(line)
             return line
-        self.say("Voice check. LMU Voice Coach.")
-        line = f"speech backend: {self.backend_name}"
-        log_line(line)
-        return line
+        event = threading.Event()
+        self._sync_line = ""
+        self._sync_phrase = TEST_PHRASE
+        self._sync_event = event
+        self.say(TEST_PHRASE)
+        if not event.wait(20):
+            line = "speech speak failed: timed out waiting for Speak to return"
+            log_line(line)
+            self._sync_event = None
+            return line
+        return self._sync_line or f"speech backend: {self.backend_name}"
 
     def set_position(self, dist_m: float, length_m: float) -> None:
         self.queue.set_position(dist_m, length_m)
@@ -252,14 +263,40 @@ class SapiSpeaker:
     def _speak(self, text: str) -> None:
         if self._backend is None:
             log_line(f"speech speak failed: no backend ({self.last_error})")
+            self._finish_sync(text, f"speech backend: none ({self.last_error})")
             return
         try:
-            self._backend.speak(text, self.rate, self.volume, self.voice_id)
+            result = self._backend.speak(text, self.rate, self.volume, self.voice_id)
             self.last_error = ""
+            line = (
+                f"Speak returned {result.hresult} rate={result.rate} volume={result.volume} "
+                f"output={result.output} spoke {result.chars} chars in {result.elapsed_ms} ms"
+            )
+            log_line(line)
+            self._finish_sync(text, f"speech backend: {self.backend_name}; {line}")
         except Exception as exc:
             self.last_error = str(exc)
             log_line(f"speech speak failed ({self.backend_name}): {exc}")
             self._try_later_backends(text)
+            if self.last_error:
+                self._finish_sync(text, f"speech speak failed ({self.backend_name}): {self.last_error}")
+            else:
+                result = getattr(self._backend, "last_result", None)
+                if result is not None:
+                    line = (
+                        f"Speak returned {result.hresult} rate={result.rate} volume={result.volume} "
+                        f"output={result.output} spoke {result.chars} chars in {result.elapsed_ms} ms"
+                    )
+                    log_line(line)
+                    self._finish_sync(text, f"speech backend: {self.backend_name}; {line}")
+                else:
+                    self._finish_sync(text, f"speech backend: {self.backend_name}")
+
+    def _finish_sync(self, text: str, line: str) -> None:
+        if self._sync_event is not None and text == self._sync_phrase:
+            self._sync_line = line
+            self._sync_event.set()
+            self._sync_event = None
 
     def _try_later_backends(self, text: str) -> None:
         from .voice_backends import BACKEND_ORDER, BUILDERS
@@ -290,16 +327,28 @@ def make_speaker():
 
 
 def run_voice_check() -> int:
-    """Speak one line and print which backend worked. Exit 1 when every backend fails."""
+    """Speak one line synchronously and print which backend worked.
+
+    Exit 1 when every backend fails, or when Speak returns without a real
+    duration (the smoke test requires more than 300 ms).
+    """
     cache = comtypes_cache_dir(default_data_dir())
     try:
-        voice = open_speech_backend(cache, log_line, speak_check="Voice check. LMU Voice Coach.")
+        voice = open_speech_backend(cache, log_line, speak_check=TEST_PHRASE)
     except Exception as exc:
         line = f"speech backend: none ({exc})"
         log_line(line)
         print(line)
         return 1
-    line = f"speech backend: {voice.name}"
+    result = voice.last_result
+    print(f"speech backend: {voice.name}")
+    if result is None:
+        print("Speak returned none")
+        voice.close()
+        return 1
+    line = f"spoke {result.chars} chars in {result.elapsed_ms} ms"
+    print(f"Speak returned {result.hresult}")
     print(line)
+    log_line(line)
     voice.close()
-    return 0
+    return 0 if result.elapsed_ms > 300 else 1

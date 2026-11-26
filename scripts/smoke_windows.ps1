@@ -58,5 +58,17 @@ if ($code -ne 0) {
 if ($Require -and ($combined -notmatch $Require)) {
     Write-Error "LMUVoiceCoach.exe $Arguments did not report: $Require"
 }
+if ($Arguments -match "test-voice") {
+    if ($combined -notmatch "spoke (\d+) chars in (\d+) ms") {
+        Write-Error "LMUVoiceCoach.exe --test-voice did not report a Speak duration"
+    }
+    $spokenMs = [int]$Matches[2]
+    if ($spokenMs -le 300) {
+        Write-Error "LMUVoiceCoach.exe --test-voice Speak took $spokenMs ms; real audio must take more than 300 ms"
+    }
+    if ($combined -notmatch "Speak returned") {
+        Write-Error "LMUVoiceCoach.exe --test-voice did not report Speak's return value"
+    }
+}
 
 Write-Host "Smoke test passed"

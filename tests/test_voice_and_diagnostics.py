@@ -8,10 +8,12 @@ from lmu_voice_coach.install_info import describe_plugin_file, steam_library_pat
 from lmu_voice_coach.speech import run_voice_check
 from lmu_voice_coach.telemetry import (
     LMU_SIZE,
+    LiveSource,
     format_diagnostics,
     lmu_map_candidates,
     read_lmu_counters,
     rf2_map_pairs,
+    sample_from_standings,
 )
 from lmu_voice_coach import voice_backends
 
@@ -99,7 +101,7 @@ def test_no_audio_device_still_counts_as_a_working_backend(tmp_path: Path, monke
     class Fake:
         name = "comtypes"
 
-        def speak(self, *_args):
+        def speak(self, *_args, **_kwargs):
             raise OSError((-2147200966, None, (None, None, None, 0, None)))
 
         def close(self):
@@ -120,6 +122,7 @@ def test_voice_check_records_the_backend(tmp_path, monkeypatch, capsys):
 
     class Fake:
         name = "comtypes"
+        last_result = voice_backends.SpeakResult(0, 80, 450, "wav")
 
         def close(self):
             return None
@@ -131,6 +134,62 @@ def test_voice_check_records_the_backend(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr("lmu_voice_coach.speech.open_speech_backend", open_backend)
     assert run_voice_check() == 0
-    assert "speech backend: comtypes" in capsys.readouterr().out
+    captured = capsys.readouterr().out
+    assert "speech backend: comtypes" in captured
+    assert "spoke 80 chars in 450 ms" in captured
+    assert "Speak returned 0" in captured
     log = (tmp_path / "LMUVoiceCoach" / "coach.log").read_text(encoding="utf-8")
     assert "speech backend: comtypes" in log
+    assert "spoke 80 chars in 450 ms" in log
+
+
+def test_ui_rate_and_volume_map_onto_sapi_ranges():
+    assert voice_backends.sapi_rate(170) == -3
+    assert voice_backends.sapi_rate(200) == 0
+    assert voice_backends.sapi_rate(5) == 5
+    assert voice_backends.sapi_volume(0.9) == 90
+    assert voice_backends.sapi_volume(90) == 90
+    assert voice_backends.sapi_volume(1) == 100
+
+
+def test_standings_speed_comes_from_lap_distance():
+    rows = [
+        {
+            "player": True,
+            "vehicleName": "Oreca 07",
+            "lapDistance": 100.0,
+            "lapsCompleted": 2,
+            "carPosition": {"x": 10.0, "y": 1.0, "z": -4.0},
+            "pathLateral": 0.4,
+        }
+    ]
+    first = sample_from_standings(rows, None, 10.0)
+    assert first is not None
+    assert first.speed_mps == 0.0
+    assert first.car == "Oreca 07"
+    rows[0]["lapDistance"] = 150.0
+    second = sample_from_standings(rows, (first.lap_dist_m, 10.0), 12.0)
+    assert second is not None
+    assert second.speed_mps == pytest.approx(25.0)
+    assert second.x == 10.0
+    assert second.y == -4.0
+    assert second.lateral_m == 0.4
+
+
+def test_map_attempt_log_is_throttled(monkeypatch):
+    import lmu_voice_coach.telemetry as telemetry
+
+    monkeypatch.setattr(telemetry, "rest_api_is_up", lambda timeout=0.12, budget=0.28: False)
+    source = LiveSource()
+    source._attempts = [("LMU_Data", "missing", 0, 2)]
+    source._queue_attempt_log()
+    source._queue_attempt_log()
+    lines = source.consume_log_lines()
+    assert len(lines) == 1
+    assert "LMU_Data: missing" in lines[0]
+    assert "Windows error 2 (FILE_NOT_FOUND)" in lines[0]
+    assert "REST 6397=no" in lines[0]
+    assert source.consume_log_lines() == []
+    source._last_attempt_logged = 0.0
+    source._queue_attempt_log()
+    assert len(source.consume_log_lines()) == 1

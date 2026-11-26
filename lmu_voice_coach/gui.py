@@ -56,15 +56,29 @@ class CoachApp:
         outer.pack(fill="both", expand=True)
 
         tk.Label(outer, text="LMU Voice Coach", bg=BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        self.status = tk.Label(outer, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=460, justify="left")
-        self.status.pack(anchor="w", pady=(2, 4))
+        diag_box = tk.Frame(outer, bg=BG)
+        diag_box.pack(fill="x", pady=(6, 8))
+        tk.Label(diag_box, text="Diagnostics", bg=BG, fg=AMBER, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        diag_row = tk.Frame(diag_box, bg=PANEL, highlightbackground=AMBER, highlightthickness=1)
+        diag_row.pack(fill="x")
+        scroll = tk.Scrollbar(diag_row)
+        scroll.pack(side="right", fill="y")
         self.diag = tk.Text(
-            outer, height=8, bg=PANEL, fg=TEXT, font=("Consolas", 8),
-            wrap="word", relief="flat", highlightthickness=0,
+            diag_row, height=9, bg=PANEL, fg=TEXT, font=("Consolas", 8),
+            wrap="word", relief="flat", highlightthickness=0, yscrollcommand=scroll.set,
         )
-        self.diag.pack(fill="x", pady=(0, 6))
+        self.diag.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=self.diag.yview)
+        self.diag.insert(
+            "1.0",
+            "Connecting to Le Mans Ultimate…\n"
+            "The live connection loop starts on launch and retries every 2 seconds.\n"
+            "Each map attempt is listed here and in coach.log.",
+        )
         self.diag.configure(state="disabled")
         self._diag_shown = ""
+        self.status = tk.Label(outer, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=460, justify="left")
+        self.status.pack(anchor="w", pady=(2, 4))
 
         board = tk.Frame(outer, bg=PANEL, padx=12, pady=10)
         board.pack(fill="x")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 
 from .coach import CoachSession
@@ -42,8 +43,8 @@ class Snapshot:
     replay: bool = False
     summary_path: str = ""
     overlay: OverlayInputs = field(default_factory=OverlayInputs)
-    diagnostics: str = ""
-    voice_line: str = ""
+    diagnostics: str = "Connecting to Le Mans Ultimate. The live loop retries every 2 seconds."
+    voice_line: str = "Voice: starting"
 
 
 def _gear_label(gear: int) -> str:
@@ -104,69 +105,77 @@ class Engine:
             self.snapshot.last_tip = "Playing a recorded demo."
 
     def _loop(self) -> None:
+        self._log("live connection loop started")
         while not self._stop.is_set():
             started = time.perf_counter()
-            with self._lock:
-                coaching = self.settings.coaching
-            if not coaching:
-                self._paint_idle()
-                if self._stop.wait(0.1):
-                    break
-                continue
-            sample = None
-            status = ""
-            connected = False
-            phrases: list[Cue] = []
-            with self._lock:
-                replay = self._replay
-                session = self.session
-            if replay is not None:
-                due = replay.poll_due()
-                connected = True
-                status = "Replay. No game needed."
-                flush = False
-                with self._lock:
-                    if self._stop.is_set():
-                        break
-                    # play_demo may have swapped the session while we were outside the lock.
-                    if self._replay is not replay or self.session is not session:
-                        continue
-                    for item in due:
-                        phrases.extend(self.session.feed(item))
-                    sample = due[-1] if due else None
-                    if replay.finished:
-                        self._replay = None
-                        flush = True
-                        self.snapshot.replay = False
-                if flush:
-                    self._flush_summary()
-            else:
-                live = self.source.poll(self._stop)
-                if self._stop.is_set():
-                    break
-                connected = live.connected
-                status = live.detail or FAILED_TO_INIT
-                sample = live.sample
-                with self._lock:
-                    if self._replay is not None or self.session is not session:
-                        continue
-                    if sample is not None and self.settings.coaching:
-                        self._ensure_reference(sample.track, sample.car)
-                        phrases = self.session.feed(sample)
-            self._speak(phrases, sample)
-            if status and status != self._last_status:
-                self._last_status = status
-                self._log(status)
-            self._paint(sample, status, connected, phrases)
-            self._log_diagnostics()
-            with self._lock:
-                completed = self.session.laps_completed
-            if completed != self._saved_laps:
-                self._saved_laps = completed
-                self._flush_summary()
+            try:
+                self._tick()
+            except Exception:
+                self._log("live connection loop failed:\n" + traceback.format_exc())
             elapsed = time.perf_counter() - started
             if self._stop.wait(max(0.0, 0.05 - elapsed)):
                 break
+
+    def _tick(self) -> None:
+        with self._lock:
+            coaching = self.settings.coaching
+        sample = None
+        status = ""
+        connected = False
+        phrases: list[Cue] = []
+        with self._lock:
+            replay = self._replay
+            session = self.session
+        if replay is not None:
+            due = replay.poll_due()
+            connected = True
+            status = "Replay. No game needed."
+            flush = False
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                # play_demo may have swapped the session while we were outside the lock.
+                if self._replay is not replay or self.session is not session:
+                    return
+                for item in due:
+                    phrases.extend(self.session.feed(item))
+                sample = due[-1] if due else None
+                if replay.finished:
+                    self._replay = None
+                    flush = True
+                    self.snapshot.replay = False
+            if flush:
+                self._flush_summary()
+        else:
+            live = self.source.poll(self._stop)
+            if self._stop.is_set():
+                return
+            connected = live.connected
+            status = live.detail or FAILED_TO_INIT
+            sample = live.sample
+            with self._lock:
+                if self._replay is not None or self.session is not session:
+                    return
+                if sample is not None and self.settings.coaching:
+                    self._ensure_reference(sample.track, sample.car)
+                    phrases = self.session.feed(sample)
+        if coaching:
+            self._speak(phrases, sample)
+        elif phrases:
+            for phrase in phrases:
+                self._log(phrase.text)
+        if status and status != self._last_status:
+            self._last_status = status
+            self._log(status)
+        self._paint(sample, status, connected, phrases)
+        for line in getattr(self.source, "consume_log_lines", lambda: [])():
+            self._log(line)
+        self._log_diagnostics()
+        with self._lock:
+            completed = self.session.laps_completed
+        if completed != self._saved_laps:
+            self._saved_laps = completed
+            self._flush_summary()
 
     def _speak(self, phrases: list[Cue], sample) -> None:
         if sample is not None and hasattr(self.speaker, "set_position"):

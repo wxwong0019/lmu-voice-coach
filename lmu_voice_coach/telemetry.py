@@ -8,6 +8,7 @@ mapping. Parsing itself is pure and is what the tests exercise.
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import os
 import sys
@@ -429,6 +430,99 @@ def rest_api_is_up(timeout: float = 0.12, budget: float = 0.28) -> bool:
     return False
 
 
+def fetch_standings(timeout: float = 0.4) -> list | None:
+    """Player rows from the built-in REST API. None when the game is not publishing them."""
+    for host in ("http://127.0.0.1:6397", "http://[::1]:6397"):
+        try:
+            with urllib.request.urlopen(host + "/rest/watch/standings", timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if isinstance(payload, list):
+            return payload
+    return None
+
+
+def sample_from_standings(rows, previous: tuple[float, float] | None, now: float) -> Sample | None:
+    """Speed and position from /rest/watch/standings when shared memory is closed.
+
+    Speed is the change in lapDistance over the time since the previous sample.
+    """
+    if not isinstance(rows, list):
+        return None
+    player = next((row for row in rows if isinstance(row, dict) and row.get("player")), None)
+    if player is None:
+        return None
+    try:
+        lap = float(player.get("lapDistance") or 0.0)
+    except (TypeError, ValueError):
+        lap = 0.0
+    prev_m, prev_t = previous if previous is not None else (lap, now)
+    dt = now - prev_t
+    delta = lap - prev_m
+    speed = delta / dt if dt > 0 and delta >= 0 else 0.0
+    pos = player.get("carPosition") if isinstance(player.get("carPosition"), dict) else {}
+    try:
+        lateral = float(player.get("pathLateral") or 0.0)
+    except (TypeError, ValueError):
+        lateral = 0.0
+    try:
+        laps = int(player.get("lapsCompleted") or 0)
+    except (TypeError, ValueError):
+        laps = 0
+    return Sample(
+        t=now,
+        lap_dist_m=lap,
+        track_length_m=0.0,
+        speed_mps=speed,
+        throttle=0.0,
+        brake=0.0,
+        steering=0.0,
+        gear=0,
+        rpm=0.0,
+        lap_number=laps,
+        sector=0,
+        in_pits=bool(player.get("inGarageStall")),
+        last_lap_time_s=0.0,
+        best_lap_time_s=0.0,
+        lap_invalid=False,
+        track="Le Mans Ultimate",
+        car=str(player.get("vehicleName") or "car"),
+        x=float(pos.get("x") or 0.0),
+        y=float(pos.get("z") or pos.get("y") or 0.0),
+        lateral_m=lateral,
+        source="rest",
+    )
+
+
+def probe_sync_objects() -> list[tuple[str, MapProbe]]:
+    """Log the lock mapping and event. They are not required to read LMU_Data, and this never creates them."""
+    if sys.platform != "win32":
+        return []
+    found: list[tuple[str, MapProbe]] = []
+    lock = _probe_windows("LMU_SharedMemoryLockData", 8)
+    if lock.mapping is not None:
+        lock.mapping.close()
+        lock.mapping = None
+    found.append(("LMU_SharedMemoryLockData", lock))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = (ctypes.c_uint, ctypes.c_bool, ctypes.c_wchar_p)
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    kernel32.SetLastError.argtypes = (ctypes.c_ulong,)
+    kernel32.SetLastError(0)
+    handle = kernel32.OpenEventW(0x00100000, False, "LMU_SharedMemoryLockEvent")
+    if handle:
+        kernel32.CloseHandle(handle)
+        found.append(("LMU_SharedMemoryLockEvent", MapProbe(None, 0, "ok", 0)))
+    else:
+        error = int(ctypes.get_last_error())
+        state = "denied" if error == 5 else "missing"
+        found.append(("LMU_SharedMemoryLockEvent", MapProbe(None, 0, state, error)))
+    return found
+
+
 class _Mapping:
     def __init__(self, data: memoryview, close) -> None:
         self.data = data
@@ -529,14 +623,18 @@ def format_diagnostics(
     return "\n".join(lines)
 
 
-def probe_named_mapping(name: str, expected: int) -> MapProbe:
-    """Open an existing mapping. Never creates one.
+def probe_named_mapping(name: str, expected: int, *, wide: bool = True) -> MapProbe:
+    """Open an existing mapping with OpenFileMapping and FILE_MAP_READ. Never creates one.
+
+    TinyPedal opens LMU_Data through Python's mmap tagname, which is
+    CreateFileMappingW and would create an empty map when the game has not
+    published one. This reader only opens a map the game already created.
 
     A mapping that exists but is smaller than ``expected`` is reported as
     ``short`` instead of looking like the game is not running.
     """
     if sys.platform == "win32":
-        return _probe_windows(name, expected)
+        return _probe_windows(name, expected, wide=wide)
     return _probe_posix(name, expected)
 
 
@@ -566,7 +664,7 @@ def _probe_posix(name: str, expected: int) -> MapProbe:
     return MapProbe(_Mapping(memoryview(view), close), size, "ok")
 
 
-def _probe_windows(name: str, expected: int) -> MapProbe:
+def _probe_windows(name: str, expected: int, *, wide: bool = True) -> MapProbe:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenFileMappingW.argtypes = (ctypes.c_uint, ctypes.c_bool, ctypes.c_wchar_p)
     kernel32.OpenFileMappingW.restype = ctypes.c_void_p
@@ -587,7 +685,12 @@ def _probe_windows(name: str, expected: int) -> MapProbe:
     FILE_MAP_READ = 0x0004
     kernel32.SetLastError.argtypes = (ctypes.c_ulong,)
     kernel32.SetLastError(0)
-    handle = kernel32.OpenFileMappingW(FILE_MAP_READ, False, name)
+    if wide:
+        handle = kernel32.OpenFileMappingW(FILE_MAP_READ, False, name)
+    else:
+        kernel32.OpenFileMappingA.argtypes = (ctypes.c_uint, ctypes.c_bool, ctypes.c_char_p)
+        kernel32.OpenFileMappingA.restype = ctypes.c_void_p
+        handle = kernel32.OpenFileMappingA(FILE_MAP_READ, False, name.encode("ascii", "ignore"))
     if not handle:
         error = int(ctypes.get_last_error())
         state = "denied" if error == 5 else "missing"
@@ -672,6 +775,13 @@ class LiveSource:
         self._install_path = ""
         self._plugins = "CustomPluginVariables.json: not checked yet"
         self._install_checked = 0.0
+        self._log_lines: list[str] = []
+        self._last_attempt_text = ""
+        self._last_attempt_logged = 0.0
+        self._next_rest_sample = 0.0
+        self._rest_rows: list | None = None
+        self._rest_prev: tuple[float, float] | None = None
+        self._rest_cached: Sample | None = None
 
     def close(self) -> None:
         for mapping in (self._lmu, self._tel, self._score):
@@ -686,7 +796,7 @@ class LiveSource:
         now = time.monotonic()
         if self._kind in ("", "short") and now >= self._next_probe:
             self._try_connect()
-            self._next_probe = now + 1.0
+            self._next_probe = now + 2.0
         elif self._kind not in ("", "short") and now >= self._next_survey:
             self._refresh_survey()
             self._next_survey = now + 2.0
@@ -715,6 +825,25 @@ class LiveSource:
             result.detail = result.detail + " " + self._plugin_note
         return result
 
+    def consume_log_lines(self) -> list[str]:
+        lines = self._log_lines
+        self._log_lines = []
+        return lines
+
+    def _queue_attempt_log(self) -> None:
+        now = time.monotonic()
+        if now - self._rest_checked > 3.0:
+            self._rest_checked = now
+            self._rest_up = rest_api_is_up()
+        text = " | ".join(format_map_attempt(name, state, size, error) for name, state, size, error in self._attempts)
+        if text == self._last_attempt_text and now - self._last_attempt_logged < 30.0:
+            return
+        self._last_attempt_text = text
+        self._last_attempt_logged = now
+        rest = "yes" if self._rest_up else "no"
+        elevated = "yes" if process_is_elevated() else "no"
+        self._log_lines.append(f"map attempt: {text}; REST 6397={rest}; elevated={elevated}")
+
     def _record(self, name: str, probe: MapProbe) -> None:
         self._attempts.append((name, probe.state, probe.size, probe.win_error))
 
@@ -724,6 +853,11 @@ class LiveSource:
         for name in lmu_map_candidates():
             probe = probe_named_mapping(name, LMU_SIZE)
             self._record(name, probe)
+            if probe.state != "ok" and sys.platform == "win32":
+                ansi = probe_named_mapping(name, LMU_SIZE, wide=False)
+                self._record(f"{name} (OpenFileMappingA)", ansi)
+                if ansi.state == "ok":
+                    probe = ansi
             found.append((name, probe))
         for telemetry_name, scoring_name in rf2_map_pairs():
             telemetry = probe_named_mapping(telemetry_name, RF2_TELEMETRY_SIZE)
@@ -732,6 +866,9 @@ class LiveSource:
             self._record(scoring_name, scoring)
             found.append((telemetry_name, telemetry))
             found.append((scoring_name, scoring))
+        for name, probe in probe_sync_objects():
+            self._record(name, probe)
+        self._queue_attempt_log()
         return found
 
     def _close_probes(self, found: list[tuple[str, MapProbe]], keep: set[int]) -> None:
@@ -848,6 +985,15 @@ class LiveSource:
             self._rest_checked = now
             self._rest_up = rest_api_is_up()
         if self._rest_up:
+            sample = self._sample_from_rest(now)
+            if sample is not None:
+                return LiveRead(
+                    True,
+                    "REST",
+                    "Shared memory is closed. Speed and position are coming from the game REST API.",
+                    sample,
+                    False,
+                )
             detail = (
                 FAILED_TO_INIT
                 + " The game is running (port 6397 answers) but no driving map is open. "
@@ -859,6 +1005,18 @@ class LiveSource:
         if any(error == 5 for _name, _state, _size, error in self._attempts):
             detail += " Windows error 5 (ACCESS_DENIED): do not run the coach as administrator unless the game is too."
         return LiveRead(False, "", detail, None, False)
+
+    def _sample_from_rest(self, now: float) -> Sample | None:
+        if now >= self._next_rest_sample:
+            self._next_rest_sample = now + 0.5
+            self._rest_rows = fetch_standings()
+        sample = sample_from_standings(self._rest_rows, self._rest_prev, now)
+        if sample is None:
+            self._rest_cached = None
+            return None
+        self._rest_prev = (sample.lap_dist_m, now)
+        self._rest_cached = sample
+        return sample
 
 
 def process_is_elevated() -> bool:
