@@ -16,6 +16,8 @@ from pathlib import Path
 _COINIT_APARTMENTTHREADED = 0x2
 _RPC_E_CHANGED_MODE = 0x80010106
 _SVSFLAGS_ASYNC = 1
+# SPERR_NOT_FOUND / no audio endpoint. Signed and unsigned forms of 0x8004503A.
+_AUDIO_DEVICE_HR = (-2147200966, 2147766330, 0x8004503A)
 
 
 class OpenedVoice:
@@ -43,6 +45,22 @@ def sapi_rate(rate: int) -> int:
 
 def sapi_volume(volume: float) -> int:
     return max(0, min(100, int(round(float(volume) * 100))))
+
+
+def _contains(value, targets) -> bool:
+    if value in targets:
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_contains(item, targets) for item in value)
+    return False
+
+
+def audio_device_error(exc: BaseException) -> bool:
+    """True when SAPI itself started but the machine has no playback device."""
+    text = str(exc).lower()
+    if "audio device" in text or "8004503a" in text:
+        return True
+    return _contains(getattr(exc, "args", ()), _AUDIO_DEVICE_HR)
 
 
 def co_initialize() -> str:
@@ -202,7 +220,14 @@ def open_speech_backend(cache: Path, log, speak_check: str | None = None) -> Ope
         try:
             voice = builder(cache)
             if speak_check:
-                voice.speak(speak_check, 170, 0.9, "")
+                try:
+                    voice.speak(speak_check, 170, 0.9, "")
+                except Exception as exc:
+                    if not audio_device_error(exc):
+                        raise
+                    log(f"speech backend: {name}")
+                    log(f"speech speak failed ({name}): {exc}")
+                    return voice
             log(f"speech backend: {name}")
             return voice
         except Exception as exc:

@@ -95,6 +95,25 @@ def test_com_is_initialized_before_a_backend_and_failures_are_kept(tmp_path: Pat
     assert "comtypes boom" in str(caught.value)
 
 
+def test_no_audio_device_still_counts_as_a_working_backend(tmp_path: Path, monkeypatch):
+    class Fake:
+        name = "comtypes"
+
+        def speak(self, *_args):
+            raise OSError((-2147200966, None, (None, None, None, 0, None)))
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(voice_backends, "co_initialize", lambda: "ok")
+    monkeypatch.setattr(voice_backends, "BUILDERS", {"comtypes": lambda _cache: Fake(), "pywin32": lambda _cache: Fake(), "powershell": lambda _cache: Fake()})
+    notes = []
+    voice = voice_backends.open_speech_backend(tmp_path, notes.append, speak_check="Voice check")
+    assert voice.name == "comtypes"
+    assert "speech backend: comtypes" in notes
+    assert any("speak failed" in note for note in notes)
+
+
 def test_voice_check_records_the_backend(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("APPDATA", str(tmp_path))
