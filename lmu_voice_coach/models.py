@@ -93,7 +93,7 @@ class Settings:
     speed_unit: str = "km/h"
     call_target_speed: bool = False
     cooldown_s: float = 6.0
-    voice_calls: bool = True
+    voice_calls: bool = False
     voice_beeps: bool = False
     reference_mode: str = "best"  # best or pro
     brake_lead_s: float = 0.5

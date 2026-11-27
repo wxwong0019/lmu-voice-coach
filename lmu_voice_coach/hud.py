@@ -406,8 +406,8 @@ def _settle_ready(
             return "cruise"
         return zone
     if latch.corner != corner:
+        # A chicane renames itself as corners collapse. That must not restart the 3s cap.
         latch.corner = corner
-        latch.ready_t = None
         latch.brake_latched = False
     if to_cue <= 0.0 and to_apex > 0.0 and zone in ("ready", "brake", "braking"):
         latch.brake_latched = True
@@ -475,6 +475,7 @@ def hud_state(
         previous_steer=previous_steer,
         yaw_rate=yaw_rate,
             lat_g=lat_g,
+            brake=brake,
         ),
         length_m,
     )
@@ -690,8 +691,9 @@ def _coast_reason(
     if abs(lat_g) >= max(0.8, lat_limit_g) * share:
         return "grip"
     # Still above the corner speed on the way in. A higher setting allows less margin.
+    # Only on the way into the corner. A straight half a lap before the apex is not "too fast".
     margin = 3.0 * (AGGRESSION_DEFAULT / share)
-    if to_apex > 12.0 and speed > target + margin:
+    if 12.0 < to_apex <= 150.0 and speed > target + margin:
         return "too fast"
     return ""
 
@@ -775,8 +777,11 @@ def _ensure_target(
     headline, hint, accent = state.headline, state.hint, state.accent
     reason = ""
     share = clamp_aggression(aggression)
-    if brake >= 0.12 or headline in ("BRAKE", "READY", "EASE", "WAIT"):
-        thr = 0.0 if brake >= 0.12 else _cap_throttle(state.target_throttle, steer, slip, off, share)
+    braking_word = headline in ("BRAKE", "READY", "LIFT") or state.phase in ("ready", "brake")
+    if brake >= 0.12 or braking_word or headline in ("EASE", "WAIT"):
+        thr = 0.0 if brake >= 0.12 or braking_word else _cap_throttle(state.target_throttle, steer, slip, off, share)
+        if latch is not None and braking_word:
+            latch.full_locked = False
         if headline == "STEADY":
             reason = _coast_reason(
                 steer, slip, lat_g, off, state.speed_mps, corner_target, to_apex, share, lat_limit_g,
@@ -911,8 +916,10 @@ def _word_color(word: str) -> str:
 
 
 def _can_cut(previous: str, word: str) -> bool:
-    """READY may become BRAKE at once. A debounced EASE may interrupt. Nothing else cuts a hold."""
+    """A brake warning replaces a throttle word at once. READY may become BRAKE at once."""
     if previous not in ("READY", "BRAKE", "LIFT", "STEADY", "GENTLE", "MORE", "FULL", "EASE", "WAIT"):
+        return True
+    if word in ("READY", "BRAKE", "LIFT") and previous in ("FULL", "MORE", "GENTLE", "STEADY"):
         return True
     if previous == "READY" and word in ("BRAKE", "LIFT"):
         return True
@@ -1235,6 +1242,7 @@ def reactive_point(
     previous_steer: float | None,
     yaw_rate: float,
     lat_g: float,
+    brake: float = 0.0,
 ) -> CuePoint | None:
     """A brake point just ahead when the wheel is turning and nothing is mapped.
 
@@ -1248,7 +1256,10 @@ def reactive_point(
     previous = 0.0 if previous_steer is None else abs(previous_steer)
     turning = lock >= 0.18 and (lock >= 0.28 or lock >= previous + 0.03)
     yawing = abs(yaw_rate) > 0.45 and abs(lat_g) > 0.7
-    if not turning and not yawing:
+    # A fast car already loading the tyres, or a hard stop with nothing mapped ahead.
+    fast_load = speed_mps > 40.0 and abs(lat_g) > 0.9 and lock >= 0.05
+    hard_stop = brake >= 0.35 and speed_mps > 35.0
+    if not turning and not yawing and not fast_load and not hard_stop:
         return None
     if abs(yaw_rate) > 0.2 and speed_mps > 8.0:
         radius = speed_mps / abs(yaw_rate)
@@ -1257,13 +1268,17 @@ def reactive_point(
     lat_cap = CLASS_G["gt3"][1] * 9.81
     target = math.sqrt(max(144.0, lat_cap * max(radius, 8.0)))
     target = max(12.0, min(target, speed_mps * 0.9))
+    if fast_load or hard_stop:
+        # The corner is still tightening. Do not treat the speed he is carrying as the target.
+        target = min(target, max(12.0, speed_mps * 0.62))
     if speed_mps < target + 3.0:
         return None
     decel = CLASS_G["gt3"][0] * 9.81 * BEGINNER_DECEL
     needed = stopping_metres(speed_mps, target, decel)
     apex_ahead = max(needed + 15.0, 28.0)
     apex_m = (lap_dist_m + apex_ahead) % length_m
-    name = f"C{int(lap_dist_m // 80)}"
+    # One stable name so GET READY's 3s cap is not reset every few metres.
+    name = "ahead"
     return CuePoint(
         name=name,
         brake_m=(apex_m - needed) % length_m,
@@ -1285,6 +1300,7 @@ def _cover_unmapped(
     previous_steer: float | None,
     yaw_rate: float,
     lat_g: float,
+    brake: float = 0.0,
 ) -> list[CuePoint]:
     """Keep a mapped corner. Add a live one only when nothing is coming up."""
     if length_m <= 100:
@@ -1303,6 +1319,7 @@ def _cover_unmapped(
         previous_steer=previous_steer,
         yaw_rate=yaw_rate,
         lat_g=lat_g,
+        brake=brake,
     )
     if live is None:
         return points

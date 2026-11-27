@@ -127,7 +127,7 @@ class Store:
         if not isinstance(settings.overlay_enabled, bool):
             settings.overlay_enabled = False
         if not isinstance(settings.voice_calls, bool):
-            settings.voice_calls = True
+            settings.voice_calls = False
         if not isinstance(settings.voice_beeps, bool):
             settings.voice_beeps = False
         if not isinstance(settings.overlay_placed, bool):

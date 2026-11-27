@@ -62,7 +62,7 @@ def _state(name: str):
         assert state.reason == "grip"
         return state
     if name == "steady-fast":
-        state = hud_state(speed_mps=36, lap_dist_m=400, brake=0, throttle=0, steer=0.05, lat_g=0.2, rear_slip=0.3, **common)
+        state = hud_state(speed_mps=36, lap_dist_m=450, brake=0, throttle=0, steer=0.05, lat_g=0.2, rear_slip=0.3, **common)
         assert state.headline == "STEADY"
         assert state.reason == "too fast"
         return state

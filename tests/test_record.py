@@ -231,6 +231,83 @@ def test_v029_markers_and_no_full_chatter():
     assert 0.40 <= exit_.target_throttle <= 0.95
 
 
+def _slowdown_zones(samples):
+    """Starts of big stops: speed falls at least 18 m/s within the next 160 m."""
+    found = []
+    used = set()
+    index = 0
+    count = len(samples)
+    while index < count:
+        sample = samples[index]
+        if sample.speed_mps >= 35:
+            end = index
+            while end < count and 0 <= samples[end].lap_dist_m - sample.lap_dist_m < 160:
+                end += 1
+            window = samples[index:end]
+            if window and sample.speed_mps - min(item.speed_mps for item in window) >= 18:
+                start = sample
+                for item in window:
+                    if item.brake >= 0.3 or item.speed_mps <= sample.speed_mps - 4:
+                        start = item
+                        break
+                key = round(start.lap_dist_m / 40)
+                if key not in used:
+                    used.add(key)
+                    found.append(start)
+                index = end
+                continue
+        index += 1
+    kept = []
+    for zone in found:
+        if kept and 0 <= zone.lap_dist_m - kept[-1].lap_dist_m < 90:
+            continue
+        kept.append(zone)
+    return kept
+
+
+def test_voice_calls_default_off_and_brake_cues_lead_the_stops():
+    """Voice is quiet until he turns it on, and every big stop still gets a brake warning."""
+    from lmu_voice_coach.coach import CoachSession
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.record import load_recording
+
+    assert Settings().voice_calls is False
+    folder = Path(__file__).resolve().parent / "recordings"
+    checked = 0
+    for path in sorted(folder.glob("*.lmurec")):
+        samples, _marks, _header = load_recording(path)
+        if len(samples) < 200:
+            continue
+        session = CoachSession(settings=Settings())
+        cues = []
+        for sample in samples:
+            session.feed(sample)
+            state = session._last_hud
+            if state is None or state.headline not in ("READY", "BRAKE", "LIFT"):
+                continue
+            if not cues or abs(sample.lap_dist_m - cues[-1][0]) > 20:
+                cues.append((sample.lap_dist_m, state.headline))
+        for zone in _slowdown_zones(samples):
+            covered = [cue for cue in cues if -20 <= zone.lap_dist_m - cue[0] <= 300]
+            assert covered, f"{path.name} has no brake cue near {zone.lap_dist_m:.0f} m"
+            checked += 1
+    assert checked >= 8
+    garage = load_recording(folder / "Fuji_v031_garage59.lmurec")[0]
+    session = CoachSession(settings=Settings())
+    first = second = None
+    for sample in garage:
+        session.feed(sample)
+        state = session._last_hud
+        if state is None or state.headline not in ("READY", "BRAKE"):
+            continue
+        if first is None and sample.lap_dist_m <= 730:
+            first = (sample.lap_dist_m, state.headline)
+        if second is None and 1100 <= sample.lap_dist_m <= 1330 and state.headline == "BRAKE":
+            second = sample.lap_dist_m
+    assert first is not None and first[1] == "BRAKE"
+    assert second is not None and second <= 1330
+
+
 def test_packaged_recordings_replay():
     folder = Path(__file__).resolve().parent / "recordings"
     folder.mkdir(exist_ok=True)
