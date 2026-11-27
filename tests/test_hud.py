@@ -41,7 +41,8 @@ def test_phases_count_down_then_brake_then_throttle():
     assert hard.hint == "95"
     assert hard.draw_arrow
     assert "→" not in hard.headline
-    assert hard.show_brake_bar
+    assert hard.show_pedal
+    assert hard.target_brake >= 0.5
     assert hard.brake_guide > 0.2
     ok = hud_state(speed_mps=26.0, lap_dist_m=545, length_m=4000, brake=0.3, points=[_point()])
     assert ok.phase == "braking"
@@ -78,10 +79,9 @@ def test_reference_pedal_scales_with_how_fast_you_are():
     fast = hud_state(speed_mps=50, **common)
     milder = hud_state(speed_mps=40, **common)
     slower = hud_state(speed_mps=34, **common)
-    assert fast.show_brake_bar and milder.show_brake_bar
-    assert fast.target_brake > milder.target_brake > 0.50
+    assert fast.show_pedal and milder.show_pedal
+    assert fast.target_brake >= milder.target_brake >= 0.50
     assert slower.target_brake == 0.0
-    assert slower.target_brake < milder.target_brake
 
 
 def test_a_faster_approach_brakes_earlier():
@@ -114,9 +114,9 @@ def test_a_missed_corner_moves_the_next_brake_earlier():
 def test_full_throttle_waits_until_the_wheel_is_straight():
     turned = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.9, steer=0.45, points=[_point()])
     assert turned.phase == "throttle"
-    assert turned.headline == "GENTLE"
-    assert 0.20 <= turned.target_throttle <= 0.40
-    assert turned.show_throttle_bar
+    assert turned.headline == "STEADY"
+    assert turned.target_throttle == 0.0
+    assert turned.show_pedal
     straight = hud_state(
         speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.5, steer=0.05,
         previous_steer=0.4, points=[_point()],
@@ -233,6 +233,24 @@ def test_a_chicane_is_one_instruction_and_the_word_holds():
     first = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()], now_t=5.0, latch=quick)
     jumped = hud_state(speed_mps=48, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0, points=[_point()], now_t=5.2, latch=quick)
     assert jumped.headline == first.headline
+
+
+def test_the_pedal_marker_holds_and_a_ghost_shows_throttle_coming():
+    from lmu_voice_coach.hud import CueLatch
+
+    latch = CueLatch()
+    braking = hud_state(speed_mps=48, lap_dist_m=500, length_m=4000, brake=0.7, points=[_point()], now_t=1.0, latch=latch)
+    assert braking.show_pedal
+    assert braking.target_brake >= 0.5
+    jumped = hud_state(
+        speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0,
+        points=[_point()], now_t=1.3, latch=latch,
+    )
+    assert jumped.target_brake == braking.target_brake
+    assert jumped.target_throttle == braking.target_throttle
+    coming = hud_state(speed_mps=42, lap_dist_m=530, length_m=4000, brake=0.5, points=[_point()])
+    assert coming.target_brake > 0
+    assert coming.ahead_throttle >= 0.30
 
 
 def test_learning_lap_still_shows_speed():

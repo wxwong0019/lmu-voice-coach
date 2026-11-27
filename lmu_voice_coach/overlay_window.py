@@ -131,9 +131,16 @@ class OverlayWindow:
             "bar_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
             "bar": canvas.create_rectangle(0, 0, 10, 10, fill=AMBER, outline=""),
             "guide_bg": canvas.create_rectangle(0, 0, 10, 10, fill=BAR, outline=""),
-            "guide_ghost": canvas.create_rectangle(0, 0, 10, 10, fill="#3d4654", outline=""),
+            "guide_ghost": canvas.create_rectangle(0, 0, 10, 10, fill="", outline=TEXT),
             "guide": canvas.create_rectangle(0, 0, 10, 10, fill=BRAKE, outline=""),
             "guide_mark": canvas.create_rectangle(0, 0, 10, 10, fill=TEXT, outline=""),
+            "pedal_throttle": canvas.create_rectangle(0, 0, 10, 10, fill=GREEN, outline=""),
+            "pedal_center": canvas.create_rectangle(0, 0, 10, 10, fill=TEXT, outline=""),
+            "tick_b50": canvas.create_rectangle(0, 0, 1, 1, fill=MUTED, outline=""),
+            "tick_b100": canvas.create_rectangle(0, 0, 1, 1, fill=MUTED, outline=""),
+            "tick_t30": canvas.create_rectangle(0, 0, 1, 1, fill=MUTED, outline=""),
+            "tick_t60": canvas.create_rectangle(0, 0, 1, 1, fill=MUTED, outline=""),
+            "tick_t100": canvas.create_rectangle(0, 0, 1, 1, fill=MUTED, outline=""),
             "arrow": canvas.create_polygon(0, 0, 0, 0, 0, 0, fill=TEXT, outline=""),
             "move": canvas.create_text(0, 0, anchor="se", fill=AMBER, text=""),
         }
@@ -172,8 +179,11 @@ class OverlayWindow:
             round(float(getattr(inputs, "bar_fill", 0.0)), 2),
             round(float(getattr(inputs, "live_brake", 0.0)), 2),
             round(float(getattr(inputs, "target_brake", 0.0)), 2),
-            getattr(inputs, "brake_match", ""),
-            bool(getattr(inputs, "show_brake_bar", False)),
+            round(float(getattr(inputs, "live_throttle", 0.0)), 2),
+            round(float(getattr(inputs, "target_throttle", 0.0)), 2),
+            round(float(getattr(inputs, "ahead_throttle", 0.0)), 2),
+            round(float(getattr(inputs, "ahead_brake", 0.0)), 2),
+            getattr(inputs, "pedal_match", ""),
             int(getattr(inputs, "speed_mps", 0.0)),
             round(scale, 2),
             self._adjust,
@@ -248,16 +258,7 @@ class OverlayWindow:
         canvas.itemconfigure(self._ids["headline"], text=headline, fill=accent, font=("Segoe UI", head_size, "bold"))
         canvas.coords(self._ids["hint"], pad + int(90 * s), margin + int(52 * s))
         canvas.itemconfigure(self._ids["hint"], text=hint, fill=accent, font=("Segoe UI", small, "bold"))
-        bar_y = margin + int(84 * s)
-        bar_h = max(10, int(16 * s))
-        bar_x = pad
-        pedal_w = max(12, int(16 * s))
-        bar_w = width - pad - margin - pedal_w - int(16 * s)
-        fill = min(1.0, max(0.0, float(getattr(inputs, "bar_fill", 0.0))))
-        canvas.coords(self._ids["bar_bg"], bar_x, bar_y, bar_x + bar_w, bar_y + bar_h)
-        canvas.coords(self._ids["bar"], bar_x, bar_y, bar_x + bar_w * fill, bar_y + bar_h)
-        canvas.itemconfigure(self._ids["bar"], fill=accent)
-        self._brake_bar(inputs, width, height, margin, s)
+        self._pedal_bar(inputs, width, height, margin, pad, s)
         if getattr(inputs, "draw_arrow", False):
             ax = pad + int(86 * s)
             ay = margin + int(18 * s)
@@ -281,35 +282,69 @@ class OverlayWindow:
                 f"speed={speed} pos={self.win.winfo_x()},{self.win.winfo_y()} size={width}x{height}"
             )
 
-    def _brake_bar(self, inputs, width: int, height: int, margin: int, scale: float) -> None:
-        """Live pedal fill with a tick at the reference pressure. Hidden off the brakes."""
+    def _pedal_bar(self, inputs, width: int, height: int, margin: int, pad: int, scale: float) -> None:
+        """One horizontal pedal. Center is coast, brake fills left, throttle fills right."""
         assert self.canvas is not None
         canvas = self.canvas
-        throttle_bar = getattr(inputs, "show_throttle_bar", False) and not getattr(inputs, "show_brake_bar", False)
-        if not getattr(inputs, "show_brake_bar", False) and not throttle_bar:
-            for name in ("guide_bg", "guide_ghost", "guide", "guide_mark"):
+        names = (
+            "bar_bg", "bar", "guide", "guide_ghost", "guide_mark", "pedal_throttle", "pedal_center", "guide_bg",
+            "tick_b50", "tick_b100", "tick_t30", "tick_t60", "tick_t100",
+        )
+        if not getattr(inputs, "show_pedal", False):
+            for name in names:
                 canvas.coords(self._ids[name], 0, 0, 0, 0)
             return
-        if throttle_bar:
-            live = min(1.0, max(0.0, float(getattr(inputs, "live_throttle", 0.0))))
-            target = min(1.0, max(0.0, float(getattr(inputs, "target_throttle", 0.0))))
-            color = _ACCENT.get(getattr(inputs, "throttle_match", "neutral"), GREEN)
+        top = height - margin - int(40 * scale)
+        thick = max(14, int(18 * scale))
+        left = pad
+        right = width - margin
+        mid = (left + right) / 2
+        half = (right - left) / 2
+        canvas.coords(self._ids["bar_bg"], left, top, right, top + thick)
+        canvas.itemconfigure(self._ids["bar_bg"], fill=BAR)
+        match = getattr(inputs, "pedal_match", "amber")
+        bright = match == "good"
+        live_brake = min(1.0, max(0.0, float(getattr(inputs, "live_brake", 0.0))))
+        live_throttle = min(1.0, max(0.0, float(getattr(inputs, "live_throttle", 0.0))))
+        brake_color = "#ff6d5c" if bright and live_brake >= live_throttle else ("#e08a3a" if match == "amber" and live_brake >= live_throttle else BRAKE)
+        gas_color = "#8dffb4" if bright and live_throttle > live_brake else ("#e08a3a" if match == "amber" and live_throttle > live_brake else GREEN)
+        canvas.coords(self._ids["guide"], mid - half * live_brake, top, mid, top + thick)
+        canvas.itemconfigure(self._ids["guide"], fill=brake_color, outline="#d7ffe6" if bright and live_brake >= live_throttle else "")
+        canvas.coords(self._ids["pedal_throttle"], mid, top, mid + half * live_throttle, top + thick)
+        canvas.itemconfigure(self._ids["pedal_throttle"], fill=gas_color, outline="#d7ffe6" if bright and live_throttle > live_brake else "")
+        canvas.coords(self._ids["pedal_center"], mid - 1, top - 2, mid + 1, top + thick + 2)
+        canvas.itemconfigure(self._ids["pedal_center"], fill=MUTED)
+
+        def marker(amount: float, side: str) -> float:
+            return mid - half * amount if side == "brake" else mid + half * amount
+
+        ghost_brake = float(getattr(inputs, "ahead_brake", 0.0))
+        ghost_throttle = float(getattr(inputs, "ahead_throttle", 0.0))
+        if ghost_brake > ghost_throttle:
+            ghost_x = marker(ghost_brake, "brake")
         else:
-            live = min(1.0, max(0.0, float(getattr(inputs, "live_brake", 0.0))))
-            target = min(1.0, max(0.0, float(getattr(inputs, "target_brake", 0.0))))
-            color = _ACCENT.get(getattr(inputs, "brake_match", "neutral"), TEXT)
-        top = margin + int(16 * scale)
-        bottom = height - margin - int(22 * scale)
-        left = width - margin - max(14, int(18 * scale))
-        right = left + max(10, int(12 * scale))
-        canvas.coords(self._ids["guide_bg"], left, top, right, bottom)
-        ghost_top = bottom - (bottom - top) * target
-        canvas.coords(self._ids["guide_ghost"], left, ghost_top, right, bottom)
-        canvas.itemconfigure(self._ids["guide_ghost"], fill="#5c6774")
-        live_top = bottom - (bottom - top) * live
-        canvas.coords(self._ids["guide"], left, live_top, right, bottom)
-        canvas.itemconfigure(self._ids["guide"], fill=color)
-        canvas.coords(self._ids["guide_mark"], left - int(3 * scale), ghost_top - 1, right + int(3 * scale), ghost_top + 2)
+            ghost_x = marker(ghost_throttle, "throttle")
+        canvas.coords(self._ids["guide_ghost"], ghost_x - int(3 * scale), top - int(4 * scale), ghost_x + int(3 * scale), top + thick + int(4 * scale))
+        canvas.itemconfigure(self._ids["guide_ghost"], fill="", outline=TEXT, width=max(1, int(2 * scale)))
+        target_brake = float(getattr(inputs, "target_brake", 0.0))
+        target_throttle = float(getattr(inputs, "target_throttle", 0.0))
+        if target_brake > target_throttle:
+            mark_x = marker(target_brake, "brake")
+        else:
+            mark_x = marker(target_throttle, "throttle")
+        canvas.coords(self._ids["guide_mark"], mark_x - int(2 * scale), top - int(6 * scale), mark_x + int(2 * scale), top + thick + int(6 * scale))
+        canvas.itemconfigure(self._ids["guide_mark"], fill=TEXT)
+        for name, amount, side in (
+            ("tick_b50", 0.50, "brake"),
+            ("tick_b100", 1.0, "brake"),
+            ("tick_t30", 0.30, "throttle"),
+            ("tick_t60", 0.60, "throttle"),
+            ("tick_t100", 1.0, "throttle"),
+        ):
+            tick = marker(amount, side)
+            canvas.coords(self._ids[name], tick, top, tick + 1, top + thick)
+        canvas.coords(self._ids["bar"], 0, 0, 0, 0)
+        canvas.coords(self._ids["guide_bg"], 0, 0, 0, 0)
 
     def _press(self, event) -> None:
         if not self.get_adjust() or self.win is None:

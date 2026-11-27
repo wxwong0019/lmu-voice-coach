@@ -63,6 +63,20 @@ def test_recording_replays_a_brake_cue_and_stays_small(tmp_path: Path):
     assert path.with_suffix(".cues.csv").exists()
 
 
+def test_a_recording_is_readable_before_it_is_closed(tmp_path: Path):
+    from lmu_voice_coach.record import load_recording
+
+    recorder = SessionRecorder(tmp_path)
+    recorder.open("Spa", "GT3")
+    recorder.write_sample(_sample(0, 100.0, brake=0.4))
+    assert recorder.path is not None
+    assert recorder.path.stat().st_size > 20
+    samples, _marks, header = load_recording(recorder.path)
+    recorder.close()
+    assert header["track"] == "Spa"
+    assert len(samples) == 1
+
+
 def test_anson_fuji_recording_does_not_flicker():
     """The v0.2.4 Fuji session had no F9 lines. The card must stay under two new words per second."""
     from collections import Counter

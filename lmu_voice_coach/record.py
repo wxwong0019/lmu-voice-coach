@@ -10,7 +10,9 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+import os
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,6 +40,7 @@ class SessionRecorder:
         self._file = None
         self._phase = ""
         self._bytes = 0
+        self._flushed = 0.0
 
     @property
     def active(self) -> bool:
@@ -108,6 +111,7 @@ class SessionRecorder:
         if phase and phase != self._phase:
             self._phase = phase
             self._write({"kind": "cue", "t": round(sample.t, 3), "dist": round(sample.lap_dist_m, 2), "phase": phase, "head": headline})
+        self._sync(force=False)
 
     def mark(self, sample: Sample | None, note: str = "issue") -> None:
         if self._gz is None:
@@ -115,10 +119,19 @@ class SessionRecorder:
         dist = 0.0 if sample is None else sample.lap_dist_m
         stamp = 0.0 if sample is None else sample.t
         self._write({"kind": "mark", "t": round(stamp, 3), "dist": round(dist, 2), "note": note})
+        self._sync(force=True)
+
+    def _sync(self, force: bool) -> None:
+        """Push a complete gzip block to disk so a killed session is still readable."""
+        now = time.monotonic()
+        if not force and now - self._flushed < 2.0:
+            return
+        self._flushed = now
         if self._gz is not None:
-            self._gz.flush()
+            self._gz.flush(zlib.Z_SYNC_FLUSH)
         if self._file is not None:
             self._file.flush()
+            os.fsync(self._file.fileno())
 
     def _write(self, row: dict) -> None:
         assert self._gz is not None

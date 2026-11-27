@@ -100,6 +100,10 @@ class OverlayInputs:
     target_throttle: float = 0.0
     show_throttle_bar: bool = False
     throttle_match: str = "dim"
+    ahead_brake: float = 0.0
+    ahead_throttle: float = 0.0
+    pedal_match: str = "dim"
+    show_pedal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +400,10 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         target_throttle=state.target_throttle,
         show_throttle_bar=state.show_throttle_bar,
         throttle_match=state.throttle_match,
+        ahead_brake=state.ahead_brake,
+        ahead_throttle=state.ahead_throttle,
+        pedal_match=state.pedal_match,
+        show_pedal=state.show_pedal,
     )
     if sample is None or sample.track_length_m <= 100 or not points:
         return OverlayInputs(

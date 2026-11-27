@@ -30,11 +30,61 @@ def _state(name: str):
         return hud_state(speed_mps=26, lap_dist_m=548, brake=0.25, **common)
     if name == "throttle":
         return hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.35, steer=0.05, previous_steer=0.3, **common)
+    if name == "gentle":
+        return hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.28, steer=0.16, previous_steer=0.4, **common)
+    if name == "full":
+        return hud_state(speed_mps=40, lap_dist_m=620, brake=0, throttle=0.95, steer=0.02, previous_steer=0.2, **common)
+    if name == "coming":
+        state = hud_state(speed_mps=42, lap_dist_m=530, brake=0.55, throttle=0.0, **common)
+        return _pedal(state, live_brake=0.55, target_brake=0.50, ahead_throttle=0.30, ahead_brake=0.0, pedal_match="good", headline="BRAKE", hint="95")
+    if name == "coast":
+        state = hud_state(speed_mps=32, lap_dist_m=548, brake=0.2, throttle=0.0, **common)
+        return _pedal(state, live_brake=0.18, target_brake=0.0, ahead_throttle=0.30, ahead_brake=0.0, pedal_match="good", headline="STEADY", hint="95")
+    if name == "amber":
+        state = hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.85, steer=0.16, previous_steer=0.4, **common)
+        return _pedal(state, live_throttle=0.85, target_throttle=0.30, pedal_match="amber", headline="GENTLE", hint="30")
     if name == "ease":
         return hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.8, steer=0.25, rear_slip=7.0, yaw_rate=1.1, **common)
     if name == "cruise":
         return hud_state(speed_mps=52, lap_dist_m=100, brake=0, **common)
     return hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
+
+
+def _pedal(state, **overrides):
+    values = {name: getattr(state, name) for name in state.__dataclass_fields__}
+    values.update(overrides)
+    values["show_pedal"] = True
+    from lmu_voice_coach.hud import HudState
+
+    return HudState(**values)
+
+
+def _draw_pedal(draw, state) -> None:
+    left, right, top, bottom = 36, 600, 124, 156
+    mid = (left + right) / 2
+    half = (right - left) / 2
+    draw.rectangle((left, top, right, bottom), fill=(44, 51, 60))
+    draw.line((mid, top - 4, mid, bottom + 4), fill=(160, 168, 176), width=2)
+    for amount, side in ((0.5, -1), (1.0, -1), (0.3, 1), (0.6, 1), (1.0, 1)):
+        x = mid + side * half * amount
+        draw.line((x, top, x, bottom), fill=(120, 128, 136))
+    match = state.pedal_match
+    brake_color = (255, 109, 92) if match == "good" else (224, 138, 58)
+    gas_color = (141, 255, 180) if match == "good" else (224, 138, 58)
+    if state.live_brake > 0:
+        draw.rectangle((mid - half * state.live_brake, top, mid, bottom), fill=brake_color if state.live_brake >= state.live_throttle else (224, 122, 95))
+    if state.live_throttle > 0:
+        draw.rectangle((mid, top, mid + half * state.live_throttle, bottom), fill=gas_color if state.live_throttle > state.live_brake else (125, 206, 160))
+    if state.ahead_brake > state.ahead_throttle:
+        ghost = mid - half * state.ahead_brake
+    else:
+        ghost = mid + half * state.ahead_throttle
+    draw.rectangle((ghost - 4, top - 6, ghost + 4, bottom + 6), outline=(244, 241, 234), width=2)
+    if state.target_brake > state.target_throttle:
+        mark = mid - half * state.target_brake
+    else:
+        mark = mid + half * state.target_throttle
+    draw.rectangle((mark - 3, top - 8, mark + 3, bottom + 8), fill=(244, 241, 234))
 
 
 def render_hud_png(state, path: Path) -> None:
@@ -47,7 +97,6 @@ def render_hud_png(state, path: Path) -> None:
     except TypeError:
         big = small = ImageFont.load_default()
     color = COLORS.get(state.accent, COLORS["neutral"])
-    pedal = COLORS.get(state.throttle_match if state.show_throttle_bar else state.brake_match, (90, 98, 110))
     draw.text((36, 36), state.speed_text, fill=(244, 241, 234), font=big)
     text_x = 160
     if state.draw_arrow:
@@ -55,19 +104,9 @@ def render_hud_png(state, path: Path) -> None:
         text_x = 176
     draw.text((text_x, 28), state.headline, fill=color, font=big)
     draw.text((160, 90), state.hint, fill=color, font=small)
-    draw.text((36, 150), state.next_line or state.bar_label, fill=(180, 190, 200), font=small)
-    bar_w = int(520 * max(0.0, min(1.0, state.bar_fill)))
-    draw.rectangle((36, 124, 556, 142), fill=(44, 51, 60))
-    if bar_w:
-        draw.rectangle((36, 124, 36 + bar_w, 142), fill=color)
-    if state.show_brake_bar or state.show_throttle_bar:
-        left, right, top, bottom = 578, 604, 36, 160
-        draw.rectangle((left, top, right, bottom), fill=(44, 51, 60))
-        ghost = bottom - int((bottom - top) * (state.target_throttle if state.show_throttle_bar else state.target_brake))
-        live = bottom - int((bottom - top) * (state.live_throttle if state.show_throttle_bar else state.live_brake))
-        draw.rectangle((left, ghost, right, bottom), fill=(92, 103, 116))
-        draw.rectangle((left, live, right, bottom), fill=pedal)
-        draw.rectangle((left - 4, ghost - 1, right + 4, ghost + 2), fill=(244, 241, 234))
+    draw.text((36, 150), state.next_line or state.hint, fill=(180, 190, 200), font=small)
+    if state.show_pedal:
+        _draw_pedal(draw, state)
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path)
 
@@ -75,7 +114,7 @@ def render_hud_png(state, path: Path) -> None:
 def test_each_hud_state_renders(tmp_path: Path):
     out = Path(os.environ["HUD_PNG_DIR"]) if os.environ.get("HUD_PNG_DIR") else tmp_path
     out.mkdir(parents=True, exist_ok=True)
-    for name in ("approach", "brake", "braking", "ok", "throttle", "ease", "cruise", "learning"):
+    for name in ("approach", "brake", "braking", "ok", "coast", "coming", "gentle", "throttle", "full", "amber", "ease", "cruise", "learning"):
         path = out / f"hud-{name}.png"
         render_hud_png(_state(name), path)
         assert path.stat().st_size > 800
