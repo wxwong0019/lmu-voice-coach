@@ -235,22 +235,20 @@ def test_a_chicane_is_one_instruction_and_the_word_holds():
     assert jumped.headline == first.headline
 
 
-def test_the_pedal_marker_holds_and_a_ghost_shows_throttle_coming():
+def test_the_target_line_eases_instead_of_jumping():
     from lmu_voice_coach.hud import CueLatch
 
     latch = CueLatch()
     braking = hud_state(speed_mps=48, lap_dist_m=500, length_m=4000, brake=0.7, points=[_point()], now_t=1.0, latch=latch)
     assert braking.show_pedal
     assert braking.target_brake >= 0.5
+    assert braking.ahead_throttle == 0.0
     jumped = hud_state(
         speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0,
         points=[_point()], now_t=1.3, latch=latch,
     )
-    assert jumped.target_brake == braking.target_brake
-    assert jumped.target_throttle == braking.target_throttle
-    coming = hud_state(speed_mps=42, lap_dist_m=530, length_m=4000, brake=0.5, points=[_point()])
-    assert coming.target_brake > 0
-    assert coming.ahead_throttle >= 0.30
+    assert jumped.target_brake > 0
+    assert jumped.target_throttle < 0.5
 
 
 def test_learning_lap_still_shows_speed():

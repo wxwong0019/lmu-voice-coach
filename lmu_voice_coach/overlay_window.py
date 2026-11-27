@@ -294,8 +294,8 @@ class OverlayWindow:
             for name in names:
                 canvas.coords(self._ids[name], 0, 0, 0, 0)
             return
-        top = height - margin - int(40 * scale)
-        thick = max(14, int(18 * scale))
+        top = height - margin - int(58 * scale)
+        thick = max(22, int(30 * scale))
         left = pad
         right = width - margin
         mid = (left + right) / 2
@@ -309,42 +309,26 @@ class OverlayWindow:
         brake_color = "#ff6d5c" if bright and live_brake >= live_throttle else ("#e08a3a" if match == "amber" and live_brake >= live_throttle else BRAKE)
         gas_color = "#8dffb4" if bright and live_throttle > live_brake else ("#e08a3a" if match == "amber" and live_throttle > live_brake else GREEN)
         canvas.coords(self._ids["guide"], mid - half * live_brake, top, mid, top + thick)
-        canvas.itemconfigure(self._ids["guide"], fill=brake_color, outline="#d7ffe6" if bright and live_brake >= live_throttle else "")
+        canvas.itemconfigure(self._ids["guide"], fill=brake_color, outline="")
         canvas.coords(self._ids["pedal_throttle"], mid, top, mid + half * live_throttle, top + thick)
-        canvas.itemconfigure(self._ids["pedal_throttle"], fill=gas_color, outline="#d7ffe6" if bright and live_throttle > live_brake else "")
-        canvas.coords(self._ids["pedal_center"], mid - 1, top - 2, mid + 1, top + thick + 2)
+        canvas.itemconfigure(self._ids["pedal_throttle"], fill=gas_color, outline="")
+        canvas.coords(self._ids["pedal_center"], mid - 1, top, mid + 1, top + thick)
         canvas.itemconfigure(self._ids["pedal_center"], fill=MUTED)
-
-        def marker(amount: float, side: str) -> float:
-            return mid - half * amount if side == "brake" else mid + half * amount
-
-        ghost_brake = float(getattr(inputs, "ahead_brake", 0.0))
-        ghost_throttle = float(getattr(inputs, "ahead_throttle", 0.0))
-        if ghost_brake > ghost_throttle:
-            ghost_x = marker(ghost_brake, "brake")
-        else:
-            ghost_x = marker(ghost_throttle, "throttle")
-        canvas.coords(self._ids["guide_ghost"], ghost_x - int(3 * scale), top - int(4 * scale), ghost_x + int(3 * scale), top + thick + int(4 * scale))
-        canvas.itemconfigure(self._ids["guide_ghost"], fill="", outline=TEXT, width=max(1, int(2 * scale)))
         target_brake = float(getattr(inputs, "target_brake", 0.0))
         target_throttle = float(getattr(inputs, "target_throttle", 0.0))
-        if target_brake > target_throttle:
-            mark_x = marker(target_brake, "brake")
+        if target_brake >= target_throttle:
+            mark_x = mid - half * target_brake
         else:
-            mark_x = marker(target_throttle, "throttle")
-        canvas.coords(self._ids["guide_mark"], mark_x - int(2 * scale), top - int(6 * scale), mark_x + int(2 * scale), top + thick + int(6 * scale))
-        canvas.itemconfigure(self._ids["guide_mark"], fill=TEXT)
-        for name, amount, side in (
-            ("tick_b50", 0.50, "brake"),
-            ("tick_b100", 1.0, "brake"),
-            ("tick_t30", 0.30, "throttle"),
-            ("tick_t60", 0.60, "throttle"),
-            ("tick_t100", 1.0, "throttle"),
-        ):
-            tick = marker(amount, side)
-            canvas.coords(self._ids[name], tick, top, tick + 1, top + thick)
-        canvas.coords(self._ids["bar"], 0, 0, 0, 0)
-        canvas.coords(self._ids["guide_bg"], 0, 0, 0, 0)
+            mark_x = mid + half * target_throttle
+        reach = int(14 * scale)
+        width_px = max(5, int(6 * scale))
+        canvas.coords(
+            self._ids["guide_mark"],
+            mark_x - width_px, top - reach, mark_x + width_px, top + thick + reach,
+        )
+        canvas.itemconfigure(self._ids["guide_mark"], fill="#ffffff")
+        for name in ("guide_ghost", "bar", "guide_bg", "tick_b50", "tick_b100", "tick_t30", "tick_t60", "tick_t100"):
+            canvas.coords(self._ids[name], 0, 0, 0, 0)
 
     def _press(self, event) -> None:
         if not self.get_adjust() or self.win is None:

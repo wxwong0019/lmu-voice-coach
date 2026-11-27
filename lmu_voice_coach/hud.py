@@ -69,8 +69,7 @@ class CueLatch:
     cached: object = None
     mark_brake: float = 0.0
     mark_throttle: float = 0.0
-    mark_ahead_b: float = 0.0
-    mark_ahead_t: float = 0.0
+    smooth_pedal: float = 0.0
     mark_t: float = -1e9
 
     def reset(self) -> None:
@@ -516,12 +515,9 @@ def hud_state(
         brake_guide=target_pedal if show_bar else 0.0,
     )
     seconds = max(0.0, to_cue) / max(speed_mps, 1.0)
-    ahead_brake, ahead_throttle = _lookahead_pedal(
-        points, lap_dist_m, length_m, speed_mps, steer, previous_steer, rear_slip, off_track, yaw_rate, lat_g,
-    )
 
     def show(built: HudState) -> HudState:
-        built = _attach_pedal(built, ahead_brake, ahead_throttle, steer, rear_slip, off_track, latch, now_t)
+        built = _attach_pedal(built, steer, rear_slip, off_track, latch, now_t)
         return _present(built, latch, now_t)
 
     if zone == "cruise":
@@ -604,26 +600,6 @@ def hud_state(
     ))
 
 
-def _step_throttle(value: float) -> float:
-    value = _clamp01(value)
-    if value < 0.12:
-        return 0.0
-    if value < 0.45:
-        return 0.30
-    if value < 0.80:
-        return 0.60
-    return 1.0
-
-
-def _step_brake(value: float) -> float:
-    value = _clamp01(value)
-    if value < 0.15:
-        return 0.0
-    if value < 0.75:
-        return 0.50
-    return 1.0
-
-
 def _cap_throttle(value: float, steer: float, rear_slip: float, off_track: bool) -> float:
     """No full throttle while the wheel is turned, the rear is loose, or the car is off."""
     if off_track or rear_slip > 4.5 or abs(steer) >= 0.32:
@@ -635,51 +611,35 @@ def _cap_throttle(value: float, steer: float, rear_slip: float, off_track: bool)
     return value
 
 
-def _lookahead_pedal(points, dist, length, speed, steer, previous, slip, off, yaw, lat) -> tuple[float, float]:
-    """Brake or throttle target about one second ahead, so the ghost can move first."""
-    if not points or length <= 100:
-        return 0.0, 0.0
-    future = (dist + max(speed, 0.0) * 1.0) % length
-    point, _to_brake, to_apex, to_throttle = _active(points, future, length)
-    unwinding = previous is None or abs(steer) <= abs(previous) + 0.02
-    preview = steer * (0.5 if unwinding else 1.0)
-    if to_apex > 8.0 and speed > point.target_mps + 3.0:
-        return (1.0 if speed - point.target_mps >= 8.0 else 0.5), 0.0
-    if to_throttle > -30.0:
-        style, target, _color = throttle_advice(
-            steer=preview, previous_steer=previous, yaw_rate=yaw, speed_mps=speed, rear_slip=slip, lat_g=lat,
-            reference_speed=None, to_throttle=to_throttle, delay_m=0.0, force_gentle=False,
-        )
-        if style in ("ease", "wait"):
-            return 0.0, 0.0
-        return 0.0, target
-    return 0.0, 0.0
-
-
-def _hold_mark(latch: CueLatch | None, now_t: float | None, values: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+def _smooth_target(latch: CueLatch | None, now_t: float | None, brake: float, throttle: float) -> tuple[float, float]:
+    """Ease the white line toward the target. The first frame snaps so it is not stuck at center."""
+    requested = throttle if throttle >= brake else -brake
     if latch is None or now_t is None:
-        return values
-    shown = (latch.mark_brake, latch.mark_throttle, latch.mark_ahead_b, latch.mark_ahead_t)
-    if values != shown and now_t - latch.mark_t < HOLD_S and latch.mark_t > -1e8:
-        return shown
-    if values != shown:
-        latch.mark_brake, latch.mark_throttle, latch.mark_ahead_b, latch.mark_ahead_t = values
+        shown = requested
+    elif latch.mark_t < -1e8:
+        latch.smooth_pedal = requested
         latch.mark_t = now_t
-    return values
+        shown = requested
+    elif getattr(latch, "_smooth_at", None) == now_t:
+        shown = latch.smooth_pedal
+    else:
+        latch.smooth_pedal += (requested - latch.smooth_pedal) * 0.35
+        latch.mark_t = now_t
+        latch._smooth_at = now_t
+        shown = latch.smooth_pedal
+    if shown >= 0:
+        return 0.0, min(1.0, shown)
+    return min(1.0, -shown), 0.0
 
 
-def _attach_pedal(state, ahead_brake, ahead_throttle, steer, slip, off, latch, now_t) -> HudState:
-    """One target on the pedal bar, stepped and held so the marker does not flicker."""
-    brake = _step_brake(state.target_brake)
-    throttle = _step_throttle(_cap_throttle(state.target_throttle, steer, slip, off))
+def _attach_pedal(state, steer, slip, off, latch, now_t) -> HudState:
+    """Live fill is immediate. The white target line eases so it does not jitter."""
+    brake = _clamp01(state.target_brake)
+    throttle = _cap_throttle(state.target_throttle, steer, slip, off)
     if brake > 0 and throttle > 0:
         throttle = 0.0
-    ghost_b = _step_brake(ahead_brake)
-    ghost_t = _step_throttle(_cap_throttle(ahead_throttle, steer * 0.5, slip, off))
-    if ghost_b > 0 and ghost_t > 0:
-        ghost_t = 0.0
-    brake, throttle, ghost_b, ghost_t = _hold_mark(latch, now_t, (brake, throttle, ghost_b, ghost_t))
-    live = state.live_brake if brake >= throttle else state.live_throttle
+    brake, throttle = _smooth_target(latch, now_t, brake, throttle)
+    live = state.live_brake if state.live_brake >= state.live_throttle else state.live_throttle
     target = brake if brake >= throttle else throttle
     if target < 0.05 and live < 0.08:
         match = "good"
@@ -693,7 +653,7 @@ def _attach_pedal(state, ahead_brake, ahead_throttle, steer, slip, off, latch, n
         live_brake=state.live_brake, target_brake=brake, brake_match=match, show_brake_bar=False,
         draw_arrow=state.draw_arrow, seconds_to_cue=state.seconds_to_cue,
         live_throttle=state.live_throttle, target_throttle=throttle, show_throttle_bar=False, throttle_match=match,
-        ahead_brake=ghost_b, ahead_throttle=ghost_t, pedal_match=match, show_pedal=True,
+        ahead_brake=0.0, ahead_throttle=0.0, pedal_match=match, show_pedal=True,
     )
 
 
