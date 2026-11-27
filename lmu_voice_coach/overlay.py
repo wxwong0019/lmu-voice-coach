@@ -290,9 +290,18 @@ def _lap_clock(samples, sample) -> tuple[float | None, float | None]:
     return elapsed, start.lap_dist_m
 
 
+def _lead_extra(session, points, dist: float, length: float) -> float:
+    if not points:
+        return 0.0
+    from .hud import _active
+
+    chosen, _brake, _apex, _throttle = _active(points, dist, length)
+    return float(getattr(session, "_brake_earlier", {}).get(chosen.name, 0.0))
+
+
 def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
     """Read the session once. Call this from the paint step, not from feed()."""
-    from .hud import estimate_cues, hud_state, learned_max_decel, points_from_corners
+    from .hud import _active, estimate_cues, hud_state, learned_max_decel, points_from_corners
 
     last_tip = session.last_tip or ""
     age = None
@@ -331,6 +340,8 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         reference_brake=reference_brake,
         reference_speed=reference_speed,
         max_decel=max_decel,
+        lead_s=getattr(settings, "brake_lead_s", 0.5),
+        extra_m=_lead_extra(session, points, dist, length),
     )
     hud_fields = dict(
         speed_mps=speed,

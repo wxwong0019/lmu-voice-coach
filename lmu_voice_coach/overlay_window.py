@@ -16,7 +16,7 @@ from .overlay import clamp_opacity, clamp_scale, normalise_hotkey
 
 BASE_W = 560
 BASE_H = 168
-TICK_MS = 40  # 25 Hz
+TICK_MS = 32  # just over 30 Hz, in step with the coach loop
 KEY = "#010203"
 PANEL = "#14181f"
 TEXT = "#f4f1ea"

@@ -25,9 +25,10 @@ def _state(dist: float, speed: float = 50, brake: float = 0.0) -> str:
 def test_phases_count_down_then_brake_then_throttle():
     assert _state(900) == "cruise"
     approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[_point()])
-    assert approach.phase == "approach"
-    assert approach.bar_fill > 0.5
-    assert "100 m" in approach.bar_label or approach.headline.endswith("m")
+    assert approach.phase == "ready"
+    assert approach.headline == "GET READY"
+    assert approach.accent == "amber"
+    assert approach.bar_fill > 0.4
     assert "brake at" in approach.next_line
     flash = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()])
     assert flash.phase == "brake"
@@ -80,6 +81,33 @@ def test_reference_pedal_scales_with_how_fast_you_are():
     assert slower.target_brake < milder.target_brake
 
 
+def test_a_faster_approach_brakes_earlier():
+    from lmu_voice_coach.hud import brake_cue_metres, usable_decel
+
+    decel = usable_decel(None, conservative=True)
+    slow = brake_cue_metres(35, 26.4, decel, 0.5)
+    fast = brake_cue_metres(60, 26.4, decel, 0.5)
+    assert fast > slow + 20
+
+    def metres_before_apex(speed: float) -> float:
+        for dist in range(0, 560):
+            state = hud_state(speed_mps=speed, lap_dist_m=float(dist), length_m=4000, brake=0, points=[_point()])
+            if state.phase == "brake":
+                return 560.0 - dist
+        return 0.0
+
+    assert metres_before_apex(60) > metres_before_apex(35) + 15
+
+
+def test_a_missed_corner_moves_the_next_brake_earlier():
+    session = CoachSession(settings=Settings(voice_calls=False, voice_beeps=False))
+    session.reference = object()
+    session.corners = [metrics(index=3, name="Turn 3", brake_dist_m=500, apex_dist_m=560, throttle_dist_m=600, min_speed_mps=26.4)]
+    late = sample(t=8, lap_dist_m=550, speed_mps=45, brake=0.2, lap_number=2)
+    session.feed(late)
+    assert session._brake_earlier.get("Turn 3", 0) >= 12
+
+
 def test_learning_lap_still_shows_speed():
     state = hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
     assert state.phase == "learning"
@@ -99,9 +127,12 @@ def test_voice_is_brake_then_speed_then_throttle():
     events, _mark = voice_events(throttle, calls=True, beeps=False, beep_mark=None, speed_mps=30, to_brake_m=0, spoken=spoken)
     assert events == [("throttle", "call")]
     approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[point])
+    assert approach.phase == "ready"
+    second = int(approach.seconds_to_cue)
+    assert second in (1, 2, 3)
     events, mark = voice_events(approach, calls=False, beeps=True, beep_mark=None, speed_mps=50, to_brake_m=100, spoken=spoken)
     assert ("beep", "beep") in events
-    assert mark == 2
+    assert mark == second
     again, _mark = voice_events(approach, calls=False, beeps=True, beep_mark=mark, speed_mps=50, to_brake_m=100, spoken=spoken)
     assert again == []
 

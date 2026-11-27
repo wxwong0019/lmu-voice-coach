@@ -18,7 +18,7 @@ from .store import default_data_dir
 from .voice_backends import TEST_PHRASE, comtypes_cache_dir, open_speech_backend
 
 
-_PRIORITY = {"lap": 0, "warning": 1, "corner": 2, "other": 3}
+_PRIORITY = {"call": -1, "beep": -1, "lap": 0, "warning": 1, "corner": 2, "other": 3}
 
 
 def as_cue(text: Cue | str) -> Cue:
@@ -90,6 +90,8 @@ class SpeechQueue:
                     and row[2].corner_index == cue.corner_index
                 )
             ]
+            if cue.kind == "call":
+                self._items = [row for row in self._items if row[2].kind not in ("other", "corner")]
             self._seq += 1
             priority = _PRIORITY.get(cue.kind, 3)
             self._items.append((priority, self._seq, cue))
@@ -208,12 +210,15 @@ class SapiSpeaker:
     def say(self, text: Cue | str) -> None:
         cue = as_cue(text)
         if cue.kind == "beep":
-            try:
-                import winsound
+            def _chirp() -> None:
+                try:
+                    import winsound
 
-                winsound.Beep(880, 70)
-            except Exception:
-                log_line("beep")
+                    winsound.Beep(880, 60)
+                except Exception:
+                    log_line("beep")
+
+            threading.Thread(target=_chirp, name="lmu-beep", daemon=True).start()
             return
         self.queue.push(cue)
 

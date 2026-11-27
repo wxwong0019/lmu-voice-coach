@@ -143,6 +143,13 @@ class CoachApp:
             opts, text="Call target corner speed", variable=self.call_speed, command=self._apply_settings,
             bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
         ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        tk.Label(opts, text="Brake lead", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=4, column=0, sticky="w")
+        self.brake_lead = tk.Scale(
+            opts, from_=2, to=12, orient="horizontal", bg=BG, fg=TEXT, highlightthickness=0,
+            troughcolor=BAR_BG, command=lambda _v: self._apply_settings(), length=140, showvalue=False,
+        )
+        self.brake_lead.set(int(round(self.engine.settings.brake_lead_s * 10)))
+        self.brake_lead.grid(row=4, column=1, columnspan=2, sticky="w")
 
         voice_row = tk.Frame(outer, bg=BG)
         voice_row.pack(fill="x", pady=(2, 2))
@@ -233,6 +240,7 @@ class CoachApp:
         settings.call_target_speed = bool(self.call_speed.get())
         settings.rate = int(self.rate.get())
         settings.volume = int(self.volume.get()) / 100.0
+        settings.brake_lead_s = max(0.2, min(1.2, int(self.brake_lead.get()) / 10.0))
         settings.voice_calls = bool(self.voice_calls.get())
         settings.voice_beeps = bool(self.voice_beeps.get())
         settings.overlay_enabled = bool(self.overlay_on.get())

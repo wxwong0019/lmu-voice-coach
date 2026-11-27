@@ -19,7 +19,9 @@ COLORS = {
 def _state(name: str):
     common = dict(length_m=4000, points=[POINT], learning=False)
     if name == "approach":
-        return hud_state(speed_mps=50, lap_dist_m=400, brake=0, **common)
+        state = hud_state(speed_mps=50, lap_dist_m=400, brake=0, **common)
+        assert state.headline == "GET READY"
+        return state
     if name == "brake":
         return hud_state(speed_mps=48, lap_dist_m=500, brake=0.2, **common)
     if name == "braking":

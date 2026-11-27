@@ -82,6 +82,7 @@ class Store:
             "voice_calls",
             "voice_beeps",
             "reference_mode",
+            "brake_lead_s",
             "overlay_enabled",
             "overlay_x",
             "overlay_y",
@@ -96,6 +97,10 @@ class Store:
             settings.verbosity = "normal"
         if settings.reference_mode not in ("best", "pro"):
             settings.reference_mode = "best"
+        try:
+            settings.brake_lead_s = min(1.2, max(0.2, float(settings.brake_lead_s)))
+        except (TypeError, ValueError):
+            settings.brake_lead_s = 0.5
         if settings.speed_unit not in ("km/h", "mph"):
             settings.speed_unit = "km/h"
         if not isinstance(settings.overlay_enabled, bool):
@@ -129,6 +134,7 @@ class Store:
                 "voice_calls": bool(settings.voice_calls),
                 "voice_beeps": bool(settings.voice_beeps),
                 "reference_mode": settings.reference_mode if settings.reference_mode in ("best", "pro") else "best",
+                "brake_lead_s": float(settings.brake_lead_s),
                 "overlay_enabled": bool(settings.overlay_enabled),
                 "overlay_x": int(settings.overlay_x),
                 "overlay_y": int(settings.overlay_y),

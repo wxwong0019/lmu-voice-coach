@@ -94,6 +94,7 @@ class Settings:
     voice_calls: bool = True
     voice_beeps: bool = False
     reference_mode: str = "best"  # best or pro
+    brake_lead_s: float = 0.5
     # Track overlay. Off until the driver turns it on. A normal always-on-top
     # window: no game hook, no injected DLL.
     overlay_enabled: bool = False

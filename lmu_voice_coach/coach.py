@@ -72,6 +72,8 @@ class CoachSession:
     _call_phase: str = ""
     _beep_mark: int | None = None
     _calls_done: set[str] = field(default_factory=set)
+    _brake_earlier: dict[str, float] = field(default_factory=dict)
+    _missed: set[str] = field(default_factory=set)
 
     def load_reference(self, trace: LapTrace, lap_time_s: float) -> None:
         self.reference = trace
@@ -136,13 +138,19 @@ class CoachSession:
 
     def _short_calls(self, sample: Sample) -> list[Cue]:
         """'Brake', the target speed, and 'throttle'. Long tips stay in chatty."""
-        if not self.settings.voice_calls and not self.settings.voice_beeps:
-            return []
         if sample.track_length_m <= 100:
             return []
         from .hud import estimate_cues, hud_state, points_from_corners, voice_events
 
         points = points_from_corners(self.corners) if self.corners else estimate_cues(self.builder.samples, sample.car)
+        from .hud import _active
+
+        extra = 0.0
+        if points:
+            chosen, _to_brake, to_apex, _to_throttle = _active(points, sample.lap_dist_m, sample.track_length_m)
+            extra = self._brake_earlier.get(chosen.name, 0.0)
+            off = sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.5
+            self._remember_miss(sample, chosen.name, chosen.target_mps, to_apex, off)
         state = hud_state(
             speed_mps=sample.speed_mps,
             lap_dist_m=sample.lap_dist_m,
@@ -151,7 +159,11 @@ class CoachSession:
             points=points,
             unit=self.settings.speed_unit,
             learning=not points,
+            lead_s=self.settings.brake_lead_s,
+            extra_m=extra,
         )
+        if not self.settings.voice_calls and not self.settings.voice_beeps:
+            return []
         to_brake = 0.0
         if points and state.phase == "approach":
             from .hud import _active
@@ -169,6 +181,20 @@ class CoachSession:
         self._call_phase = state.phase
         self._beep_mark = mark
         return [self._cue(text, kind, sample) for text, kind in events]
+
+    def _remember_miss(self, sample: Sample, name: str, target_mps: float, to_apex: float, off_track: bool) -> None:
+        """A late or off-track corner moves the next brake cue earlier."""
+        if not name:
+            return
+        late = 0.0 <= to_apex < 18.0 and sample.speed_mps > target_mps + 8.0
+        if not late and not off_track:
+            return
+        key = f"{sample.lap_number}:{name}"
+        if key in self._missed:
+            return
+        self._missed.add(key)
+        added = max(12.0, sample.speed_mps * 0.3)
+        self._brake_earlier[name] = min(80.0, self._brake_earlier.get(name, 0.0) + added)
 
     def _switch_combo(self) -> None:
         self.reference = None

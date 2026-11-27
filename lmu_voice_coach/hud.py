@@ -12,8 +12,11 @@ from dataclasses import dataclass
 from .models import display_speed
 from .trace import signed_delta_m
 
-APPROACH_M = 160.0
+APPROACH_M = 250.0
 BRAKE_FLASH_M = 12.0
+READY_S = 3.0
+DEFAULT_LEAD_S = 0.5
+BEGINNER_DECEL = 0.85
 # Below this the car is crawling; never keep a brake target.
 SLOW_MPS = 30.0 / 3.6
 SPEED_MARGIN_MPS = 1.0
@@ -67,6 +70,7 @@ class HudState:
     brake_match: str = "dim"  # red under, amber over, green within 10%, dim hidden
     show_brake_bar: bool = False
     draw_arrow: bool = False
+    seconds_to_cue: float = 0.0
 
 
 def _ahead(target: float, car: float, length: float) -> float:
@@ -80,6 +84,36 @@ def _clamp01(value: float) -> float:
     if value != value:
         return 0.0
     return min(1.0, max(0.0, value))
+
+
+def clamp_lead(value: object) -> float:
+    """Seconds of warning before the car must already be braking. Default is beginner-friendly."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_LEAD_S
+    if not math.isfinite(number):
+        return DEFAULT_LEAD_S
+    return min(1.2, max(0.2, number))
+
+
+def usable_decel(max_decel: float | None, *, conservative: bool) -> float:
+    capable = max_decel if max_decel and max_decel > 6.0 else CLASS_G["gt3"][0] * 9.81
+    if conservative:
+        return capable * BEGINNER_DECEL
+    return capable
+
+
+def stopping_metres(speed_mps: float, target_mps: float, decel: float) -> float:
+    """Distance needed to slow from v to vt. Faster v needs more metres."""
+    if speed_mps <= target_mps or decel <= 0.5:
+        return 0.0
+    return (speed_mps * speed_mps - target_mps * target_mps) / (2.0 * decel)
+
+
+def brake_cue_metres(speed_mps: float, target_mps: float, decel: float, lead_s: float, extra_m: float = 0.0) -> float:
+    """Metres before the apex where BRAKE appears. Grows with speed and reaction time."""
+    return stopping_metres(speed_mps, target_mps, decel) + max(0.0, speed_mps) * clamp_lead(lead_s) + max(0.0, extra_m)
 
 
 def brake_match(live: float, target: float) -> str:
@@ -130,7 +164,7 @@ def target_brake_pressure(
     the reference speed at this distance; it is not replayed as a raw percentage.
     """
     del entry_mps, peak  # the closed loop uses speed and distance, not a fixed peak
-    if phase not in ("approach", "brake", "braking"):
+    if phase not in ("ready", "approach", "brake", "braking"):
         return 0.0
     if speed_mps <= target_mps + SPEED_MARGIN_MPS or speed_mps < SLOW_MPS:
         return 0.0
@@ -145,7 +179,7 @@ def target_brake_pressure(
             return 0.0
         reference_need = max(0.5, (reference_speed * reference_speed - target_mps * target_mps) / (2.0 * distance))
         return _clamp01(float(reference_brake) * required / reference_need)
-    capable = max_decel if max_decel and max_decel > 6.0 else CLASS_G["gt3"][0] * 9.81
+    capable = usable_decel(max_decel, conservative=reference_brake is None)
     return _clamp01(required / capable)
 
 
@@ -161,6 +195,8 @@ def hud_state(
     reference_brake: float | None = None,
     reference_speed: float | None = None,
     max_decel: float | None = None,
+    lead_s: float = DEFAULT_LEAD_S,
+    extra_m: float = 0.0,
 ) -> HudState:
     """One frame of the HUD. Always includes the current speed."""
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
@@ -182,17 +218,28 @@ def hud_state(
     point, to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
     target_text = str(display_speed(point.target_mps, unit))
     next_line = f"next: {point.name} in {max(0, int(to_apex))} m, brake at {max(0, int(to_brake))} m"
+    decel = usable_decel(max_decel, conservative=reference_brake is None and reference_speed is None)
+    already_slow = speed_mps <= point.target_mps + SPEED_MARGIN_MPS or speed_mps < SLOW_MPS
+    cue_m = 0.0 if already_slow else brake_cue_metres(speed_mps, point.target_mps, decel, lead_s, extra_m)
+    physics_m = stopping_metres(speed_mps, point.target_mps, decel)
+    # to_cue is how far the BRAKE flash still is. It shrinks as speed rises.
+    to_cue = to_apex - cue_m
+    lookout = max(APPROACH_M, speed_mps * READY_S)
     zone = "cruise"
-    if to_brake > APPROACH_M:
-        zone = "cruise"
-    elif to_brake > BRAKE_FLASH_M:
-        zone = "approach"
-    elif to_brake > -8.0 and to_apex > 0:
-        zone = "brake"
-    elif to_apex > 0:
+    if already_slow and to_apex > 0:
         zone = "braking"
-    elif to_throttle > -25.0:
+    elif to_throttle > -25.0 and to_apex <= 0:
         zone = "throttle"
+    elif to_apex <= 0:
+        zone = "cruise"
+    elif to_cue > lookout:
+        zone = "cruise"
+    elif to_cue > 0:
+        zone = "ready"
+    elif to_apex > physics_m:
+        zone = "brake"
+    else:
+        zone = "braking"
     live = _clamp01(brake)
     target_pedal = target_brake_pressure(
         phase=zone,
@@ -206,7 +253,7 @@ def hud_state(
         reference_speed=reference_speed,
         max_decel=max_decel,
     )
-    show_bar = zone in ("approach", "brake", "braking") and target_pedal > 0.04
+    show_bar = zone in ("ready", "brake", "braking") and target_pedal > 0.04
     match = brake_match(live, target_pedal) if show_bar else "dim"
     pedal = dict(
         live_brake=live,
@@ -215,23 +262,26 @@ def hud_state(
         show_brake_bar=show_bar,
         brake_guide=target_pedal if show_bar else 0.0,
     )
-    if to_brake > APPROACH_M:
+    seconds = max(0.0, to_cue) / max(speed_mps, 1.0)
+    if zone == "cruise":
         return HudState(
             "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
-            0.0, "", accent="neutral", target_mps=point.target_mps, corner_name=point.name, **pedal,
+            0.0, "", accent="neutral", target_mps=point.target_mps, corner_name=point.name,
+            seconds_to_cue=seconds, **pedal,
         )
-    if to_brake > BRAKE_FLASH_M:
-        fill = _clamp01(to_brake / APPROACH_M)
+    if zone == "ready":
+        fill = 1.0 - _clamp01(to_cue / lookout)
         return HudState(
-            "approach", speed_mps, speed_text, f"{int(to_brake)} m", "brake point",
-            next_line, fill, f"{int(to_brake)} m", pedal["brake_guide"], "amber", point.target_mps, point.name,
+            "ready", speed_mps, speed_text, "GET READY", f"{max(0, int(to_cue))} m",
+            next_line, fill, f"{max(0, int(to_cue))} m", pedal["brake_guide"], "amber", point.target_mps, point.name,
+            seconds_to_cue=seconds,
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         )
-    if to_brake > -8.0 and to_apex > 0:
+    if zone == "brake":
         return HudState(
             "brake", speed_mps, speed_text, "BRAKE", target_text,
             "", 1.0, "BRAKE", pedal["brake_guide"], "red", point.target_mps, point.name,
-            draw_arrow=True,
+            draw_arrow=True, seconds_to_cue=0.0,
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         )
     if to_apex > 0:
@@ -323,7 +373,7 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
         return []
     length = usable[-1].track_length_m
     decel_g, lat_g = CLASS_G[car_class(car or usable[-1].car)]
-    decel = decel_g * 9.81
+    decel = decel_g * 9.81 * BEGINNER_DECEL
     lat_limit = lat_g * 9.81
     observed = 0.0
     for earlier, later in zip(usable, usable[1:]):
@@ -392,15 +442,18 @@ def voice_events(
     """One Brake, one target speed, and one throttle per corner, plus optional 3-2-1 beeps."""
     events: list[tuple[str, str]] = []
     mark = beep_mark
-    if beeps and state.phase == "approach" and speed_mps > 8 and to_brake_m > 0:
-        seconds = int(to_brake_m / speed_mps)
+    if beeps and state.phase == "ready" and speed_mps > 8 and state.seconds_to_cue > 0:
+        seconds = int(state.seconds_to_cue)
         beep_key = f"{state.corner_name}:beep:{seconds}"
         if seconds in (1, 2, 3) and beep_key not in spoken:
             spoken.add(beep_key)
             events.append(("beep", "beep"))
             mark = seconds
-    elif state.phase != "approach":
+    elif state.phase != "ready":
         mark = None
+    if beeps and state.phase == "brake" and f"{state.corner_name}:beep:now" not in spoken:
+        spoken.add(f"{state.corner_name}:beep:now")
+        events.append(("beep", "beep"))
     if calls and state.corner_name:
         if state.phase == "brake" and f"{state.corner_name}:brake" not in spoken:
             spoken.add(f"{state.corner_name}:brake")

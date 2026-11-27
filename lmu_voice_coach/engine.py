@@ -150,7 +150,7 @@ class Engine:
                     self._loop_error_at = now
                     self._log("live connection loop failed:\n" + tb)
             elapsed = time.perf_counter() - started
-            if self._stop.wait(max(0.0, 0.05 - elapsed)):
+            if self._stop.wait(max(0.0, 0.03 - elapsed)):
                 break
 
     def _tick(self) -> None:
