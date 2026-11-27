@@ -46,7 +46,11 @@ def _state(name: str):
     if name == "ease":
         return hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.8, steer=0.25, rear_slip=7.0, yaw_rate=1.1, **common)
     if name == "cruise":
-        return hud_state(speed_mps=52, lap_dist_m=100, brake=0, **common)
+        return hud_state(speed_mps=52, lap_dist_m=100, brake=0, steer=0.02, **common)
+    if name == "straight":
+        return hud_state(speed_mps=50, lap_dist_m=100, brake=0, throttle=1.0, steer=0.02, **common)
+    if name == "steady":
+        return hud_state(speed_mps=14, lap_dist_m=545, brake=0, throttle=0.0, steer=0.40, **common)
     return hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
 
 
@@ -117,7 +121,7 @@ def render_hud_png(state, path: Path) -> None:
 def test_each_hud_state_renders(tmp_path: Path):
     out = Path(os.environ["HUD_PNG_DIR"]) if os.environ.get("HUD_PNG_DIR") else tmp_path
     out.mkdir(parents=True, exist_ok=True)
-    for name in ("approach", "brake", "braking", "ok", "coast", "coming", "gentle", "throttle", "full", "amber", "ease", "cruise", "learning"):
+    for name in ("approach", "brake", "braking", "ok", "coast", "coming", "gentle", "throttle", "full", "straight", "steady", "amber", "ease", "cruise", "learning"):
         path = out / f"hud-{name}.png"
         render_hud_png(_state(name), path)
         assert path.stat().st_size > 800

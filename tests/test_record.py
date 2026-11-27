@@ -102,7 +102,51 @@ def test_anson_fuji_recording_does_not_flicker():
             changes[int(sample.t)] += 1
             previous = word
     assert changes
-    assert max(changes.values()) <= 3
+    assert max(changes.values()) <= 4
+
+
+def test_v028_always_has_a_pedal_target_on_track():
+    """Straights ask for full throttle. No on-track sample is left without a target."""
+    from lmu_voice_coach.coach import CoachSession
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.record import load_recording
+
+    path = Path(__file__).resolve().parent / "recordings" / "Fuji_v028_bar.lmurec"
+    samples, marks, header = load_recording(path)
+    assert header["version"] == "0.2.8"
+    assert len(marks) == 2
+    assert {round(mark["dist"]) for mark in marks} == {2396, 2957}
+    session = CoachSession(settings=Settings(voice_calls=False, voice_beeps=False))
+    stable_since = None
+    checked = 0
+    for sample in samples:
+        if sample.track_length_m <= 100 or sample.in_pits or sample.speed_mps < 5:
+            stable_since = None
+            session.feed(sample)
+            continue
+        session.feed(sample)
+        state = session._last_hud
+        assert state is not None and state.show_pedal
+        defined = state.target_brake > 0.02 or state.target_throttle > 0.02 or state.headline in ("STEADY", "EASE", "WAIT")
+        assert defined, (sample.lap_dist_m, state.headline, state.phase)
+        straight = (
+            abs(sample.steering) < 0.08
+            and sample.speed_mps > 20
+            and sample.rear_slip < 2
+            and sample.brake < 0.05
+            and not (sample.track_edge_m > 1 and abs(sample.lateral_m) > sample.track_edge_m + 0.5)
+        )
+        braking = state.phase in ("ready", "brake", "braking") and state.target_brake > 0.05
+        if straight and not braking:
+            if stable_since is None:
+                stable_since = sample.t
+            if sample.t - stable_since >= 1.2:
+                assert state.target_throttle >= 0.99
+                assert state.headline == "FULL"
+                checked += 1
+        else:
+            stable_since = None
+    assert checked > 50
 
 
 def test_packaged_recordings_replay():

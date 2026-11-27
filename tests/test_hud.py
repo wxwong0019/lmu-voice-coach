@@ -254,7 +254,9 @@ def test_the_target_line_eases_instead_of_jumping():
 def test_learning_lap_still_shows_speed():
     state = hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
     assert state.phase == "learning"
-    assert state.headline == "learning lap"
+    assert state.headline == "FULL"
+    assert state.target_throttle >= 0.99
+    assert state.show_pedal
     assert state.speed_text == "144"
 
 

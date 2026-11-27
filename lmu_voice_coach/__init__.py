@@ -1,3 +1,3 @@
 """LMU Voice Coach: offline, real-time driving tips for Le Mans Ultimate."""
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"

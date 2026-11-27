@@ -7,7 +7,7 @@ reference lap exists, corners are estimated from the driven path.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .models import display_speed
 from .trace import signed_delta_m
@@ -62,6 +62,8 @@ class CueLatch:
     shown_hint: str = ""
     shown_accent: str = "neutral"
     shown_t: float = -1e9
+    shown_tb: float = 0.0
+    shown_tt: float = 0.0
     slip_since: float | None = None
     slip_clear_t: float | None = None
     ease_on: bool = False
@@ -429,20 +431,26 @@ def hud_state(
     if latch is not None and now_t is not None and latch.frame_t == now_t and latch.cached is not None:
         return latch.cached  # type: ignore[return-value]
     if not points or length_m <= 100:
-        return _present(HudState(
-            phase="learning",
-            speed_mps=speed_mps,
-            speed_text=speed_text,
-            headline="learning lap" if learning or not points else speed_text,
-            hint="speed",
-            next_line="",
-            bar_fill=0.0,
-            bar_label="",
-            brake_guide=0.0,
-            accent="neutral",
-            target_mps=0.0,
-            corner_name="",
-        ), latch, now_t)
+        return _present(
+            _ensure_target(
+                HudState(
+                    phase="learning",
+                    speed_mps=speed_mps,
+                    speed_text=speed_text,
+                    headline="learning lap" if learning or not points else speed_text,
+                    hint="speed",
+                    next_line="",
+                    bar_fill=0.0,
+                    bar_label="",
+                    brake_guide=0.0,
+                    accent="neutral",
+                    target_mps=0.0,
+                    corner_name="",
+                ),
+                steer, rear_slip, off_track, throttle,
+            ),
+            latch, now_t,
+        )
     point, to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
     target_text = str(display_speed(point.target_mps, unit))
     follower = _next_after(points, point, length_m)
@@ -517,6 +525,7 @@ def hud_state(
     seconds = max(0.0, to_cue) / max(speed_mps, 1.0)
 
     def show(built: HudState) -> HudState:
+        built = _ensure_target(built, steer, rear_slip, off_track, throttle)
         built = _attach_pedal(built, steer, rear_slip, off_track, latch, now_t)
         return _present(built, latch, now_t)
 
@@ -600,6 +609,48 @@ def hud_state(
     ))
 
 
+def _ensure_target(state: HudState, steer: float, slip: float, off: bool, live_throttle: float, keep_headline: bool = False) -> HudState:
+    """Every on-track frame has a pedal target. A stable straight asks for full throttle."""
+    live_throttle = _clamp01(live_throttle)
+    brake = state.target_brake
+    thr = _cap_throttle(state.target_throttle, steer, slip, off)
+    if brake > 0.05 and thr > 0:
+        thr = 0.0
+    headline, hint, accent = state.headline, state.hint, state.accent
+    lock = abs(steer)
+    straight = lock < 0.10 and slip < 2.0 and not off
+    opening = lock < 0.22 and slip < 3.5 and not off
+    on_straight = state.phase in ("cruise", "throttle", "learning")
+    if brake < 0.05 and thr < 0.05 and headline not in ("EASE", "WAIT", "BRAKE", "READY"):
+        if on_straight and straight and state.speed_mps >= 18:
+            headline, hint, thr, accent = "FULL", "100", 1.0, "green"
+        elif on_straight and opening and state.speed_mps >= 7:
+            thr = 0.60 if lock < 0.12 else 0.30
+            headline = "MORE" if thr >= 0.6 else "GENTLE"
+            hint = "60" if thr >= 0.6 else "30"
+            accent = "green"
+        elif state.phase == "learning" and straight and state.speed_mps >= 7:
+            headline, hint, thr, accent = "GENTLE", "30", 0.30, "green"
+        else:
+            headline = "STEADY"
+            if hint in ("", "speed"):
+                hint = "0"
+            thr = 0.0
+            accent = "green"
+    if keep_headline:
+        headline, hint, accent = state.headline, state.hint, state.accent
+    return replace(
+        state,
+        headline=headline,
+        hint=hint,
+        accent=accent,
+        live_throttle=live_throttle,
+        target_throttle=thr,
+        target_brake=brake,
+        show_pedal=True,
+    )
+
+
 def _cap_throttle(value: float, steer: float, rear_slip: float, off_track: bool) -> float:
     """No full throttle while the wheel is turned, the rear is loose, or the car is off."""
     if off_track or rear_slip > 4.5 or abs(steer) >= 0.32:
@@ -678,11 +729,11 @@ def _word_color(word: str) -> str:
 
 def _can_cut(previous: str, word: str) -> bool:
     """READY may become BRAKE at once. A debounced EASE may interrupt. Nothing else cuts a hold."""
-    if not previous:
+    if previous not in ("READY", "BRAKE", "LIFT", "STEADY", "GENTLE", "MORE", "FULL", "EASE", "WAIT"):
         return True
     if previous == "READY" and word in ("BRAKE", "LIFT"):
         return True
-    if previous == "FULL" and word in ("GENTLE", "EASE", "LIFT", "BRAKE"):
+    if previous == "FULL" and word in ("GENTLE", "MORE", "EASE", "LIFT", "BRAKE", "STEADY"):
         return True
     return word == "EASE"
 
@@ -710,13 +761,13 @@ def _present(state: HudState, latch: CueLatch | None, now_t: float | None) -> Hu
             state.target_mps,
             state.corner_name,
             live_brake=state.live_brake,
-            target_brake=state.target_brake,
+            target_brake=latch.shown_tb,
             brake_match=state.brake_match,
             show_brake_bar=state.show_brake_bar,
             draw_arrow=state.draw_arrow,
             seconds_to_cue=state.seconds_to_cue,
             live_throttle=state.live_throttle,
-            target_throttle=state.target_throttle,
+            target_throttle=latch.shown_tt,
             show_throttle_bar=state.show_throttle_bar,
             throttle_match=state.throttle_match,
             ahead_brake=state.ahead_brake,
@@ -730,6 +781,8 @@ def _present(state: HudState, latch: CueLatch | None, now_t: float | None) -> Hu
         latch.shown_phase = state.phase
         latch.shown_hint = state.hint
         latch.shown_accent = state.accent
+        latch.shown_tb = state.target_brake
+        latch.shown_tt = state.target_throttle
         latch.shown_t = now_t
     latch.frame_t = now_t
     latch.cached = state
