@@ -14,6 +14,9 @@ from .trace import signed_delta_m
 
 APPROACH_M = 160.0
 BRAKE_FLASH_M = 12.0
+# Below this the car is crawling; never keep a brake target.
+SLOW_MPS = 30.0 / 3.6
+SPEED_MARGIN_MPS = 1.0
 # Class defaults: longitudinal g, lateral g. Conservative, not a setup sheet.
 CLASS_G = {
     "hypercar": (2.3, 2.2),
@@ -90,6 +93,24 @@ def brake_match(live: float, target: float) -> str:
     return "green"
 
 
+def learned_max_decel(speed: list[float], brake: list[float], bin_m: float) -> float | None:
+    """Peak deceleration per unit of brake, from a reference trace. m/s^2 at full pedal."""
+    if bin_m <= 0 or len(speed) < 3 or len(brake) != len(speed):
+        return None
+    best = 0.0
+    for index in range(len(speed) - 1):
+        pressed = brake[index]
+        if pressed < 0.25:
+            continue
+        before = speed[index]
+        after = speed[index + 1]
+        if after >= before - 0.15:
+            continue
+        decel = (before * before - after * after) / (2.0 * bin_m)
+        best = max(best, decel / pressed)
+    return best if best > 6.0 else None
+
+
 def target_brake_pressure(
     *,
     phase: str,
@@ -99,27 +120,33 @@ def target_brake_pressure(
     target_mps: float,
     entry_mps: float,
     peak: float,
-    reference_brake: float | None,
+    reference_brake: float | None = None,
+    reference_speed: float | None = None,
+    max_decel: float | None = None,
 ) -> float:
-    """Reference-lap brake at this distance, or a peak that tapers to 0 by turn-in."""
-    if reference_brake is not None:
-        return _clamp01(reference_brake)
+    """Pedal required to arrive at vt, closed on current speed.
+
+    a_req = (v^2 - vt^2) / (2d). A reference trace scales that demand against
+    the reference speed at this distance; it is not replayed as a raw percentage.
+    """
+    del entry_mps, peak  # the closed loop uses speed and distance, not a fixed peak
     if phase not in ("approach", "brake", "braking"):
         return 0.0
-    hit = min(0.92, max(0.85, peak if peak > 0 else 0.88))
-    if phase in ("approach", "brake"):
-        if phase == "brake" or to_brake <= 40.0:
-            return hit
-        ramp = _clamp01((APPROACH_M - to_brake) / max(1.0, APPROACH_M - 40.0))
-        return hit * ramp
-    span = max(8.0, entry_mps - target_mps)
-    speed_left = _clamp01((speed_mps - target_mps) / span)
-    if to_apex > 0:
-        dist_left = _clamp01(to_apex / max(1.0, to_apex + max(0.0, -to_brake)))
-        remain = min(speed_left, dist_left)
-    else:
-        remain = speed_left
-    return hit * remain
+    if speed_mps <= target_mps + SPEED_MARGIN_MPS or speed_mps < SLOW_MPS:
+        return 0.0
+    distance = to_apex if to_apex > 1.0 else max(to_brake, 1.0)
+    distance = max(4.0, distance)
+    required = max(0.0, (speed_mps * speed_mps - target_mps * target_mps) / (2.0 * distance))
+    if required <= 0.4:
+        return 0.0
+    if reference_brake is not None and reference_speed is not None and reference_speed > target_mps + SPEED_MARGIN_MPS:
+        # Already slower than the reference car was here: stop asking for brake.
+        if speed_mps <= reference_speed:
+            return 0.0
+        reference_need = max(0.5, (reference_speed * reference_speed - target_mps * target_mps) / (2.0 * distance))
+        return _clamp01(float(reference_brake) * required / reference_need)
+    capable = max_decel if max_decel and max_decel > 6.0 else CLASS_G["gt3"][0] * 9.81
+    return _clamp01(required / capable)
 
 
 def hud_state(
@@ -132,6 +159,8 @@ def hud_state(
     unit: str = "km/h",
     learning: bool = False,
     reference_brake: float | None = None,
+    reference_speed: float | None = None,
+    max_decel: float | None = None,
 ) -> HudState:
     """One frame of the HUD. Always includes the current speed."""
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
@@ -174,8 +203,10 @@ def hud_state(
         entry_mps=point.entry_mps,
         peak=point.peak_brake,
         reference_brake=reference_brake,
+        reference_speed=reference_speed,
+        max_decel=max_decel,
     )
-    show_bar = zone in ("approach", "brake", "braking") and (target_pedal > 0.04 or live > 0.04)
+    show_bar = zone in ("approach", "brake", "braking") and target_pedal > 0.04
     match = brake_match(live, target_pedal) if show_bar else "dim"
     pedal = dict(
         live_brake=live,
@@ -207,7 +238,9 @@ def hud_state(
         span = max(1.0, point.entry_mps - point.target_mps)
         remain = speed_mps - point.target_mps
         fill = _clamp01(remain / span)
-        if speed_mps > point.target_mps + 1.5:
+        if target_pedal <= 0.02:
+            hint, headline = "OK - turn in", target_text
+        elif speed_mps > point.target_mps + 1.5:
             hint, headline = "brake harder", target_text
         elif brake > 0.25 and speed_mps < point.target_mps - 2.0:
             hint, headline = "release", target_text

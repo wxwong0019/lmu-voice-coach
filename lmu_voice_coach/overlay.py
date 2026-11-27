@@ -292,7 +292,7 @@ def _lap_clock(samples, sample) -> tuple[float | None, float | None]:
 
 def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
     """Read the session once. Call this from the paint step, not from feed()."""
-    from .hud import estimate_cues, hud_state, points_from_corners
+    from .hud import estimate_cues, hud_state, learned_max_decel, points_from_corners
 
     last_tip = session.last_tip or ""
     age = None
@@ -312,9 +312,14 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
     points = list(getattr(session, "_hud_points", None) or [])
     learning = sample is not None and not session.corners and not points
     reference_brake = None
+    reference_speed = None
+    max_decel = None
     ref = getattr(session, "reference", None)
-    if sample is not None and ref is not None and getattr(ref, "brake", None):
-        reference_brake = float(ref.brake[ref.index_of(sample.lap_dist_m)])
+    if sample is not None and ref is not None and getattr(ref, "brake", None) and getattr(ref, "speed", None):
+        index = ref.index_of(sample.lap_dist_m)
+        reference_brake = float(ref.brake[index])
+        reference_speed = float(ref.speed[index])
+        max_decel = learned_max_decel(ref.speed, ref.brake, ref.bin_m)
     state = hud_state(
         speed_mps=speed,
         lap_dist_m=dist,
@@ -324,6 +329,8 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         unit=unit,
         learning=learning or not points,
         reference_brake=reference_brake,
+        reference_speed=reference_speed,
+        max_decel=max_decel,
     )
     hud_fields = dict(
         speed_mps=speed,

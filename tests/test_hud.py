@@ -50,29 +50,34 @@ def test_phases_count_down_then_brake_then_throttle():
     assert gas.hint in ("gentle", "full")
 
 
-def test_brake_bar_follows_the_reference_trace():
-    under = hud_state(
-        speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.40,
-        points=[_point()], reference_brake=0.80,
+def test_brake_target_drops_to_zero_once_slow_enough():
+    stopped = hud_state(speed_mps=20, lap_dist_m=530, length_m=4000, brake=0.6, points=[_point()])
+    assert stopped.target_brake == 0.0
+    assert stopped.show_brake_bar is False
+    assert stopped.hint == "OK - turn in"
+    crawling = hud_state(
+        speed_mps=7.0, lap_dist_m=530, length_m=4000, brake=0.4,
+        points=[CuePoint("T1", 500, 560, 600, target_mps=5.0, entry_mps=20, peak_brake=0.9)],
     )
-    assert under.show_brake_bar
-    assert abs(under.target_brake - 0.80) < 1e-6
-    assert abs(under.live_brake - 0.40) < 1e-6
-    assert under.brake_match == "red"
-    matched = hud_state(
-        speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.84,
-        points=[_point()], reference_brake=0.80,
+    assert crawling.target_brake == 0.0
+    done = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0.2, points=[_point()])
+    assert done.phase == "throttle"
+    assert done.target_brake == 0.0
+    assert done.show_brake_bar is False
+
+
+def test_reference_pedal_scales_with_how_fast_you_are():
+    common = dict(
+        lap_dist_m=520, length_m=4000, brake=0.3, points=[_point()],
+        reference_brake=0.50, reference_speed=36.0,
     )
-    assert matched.brake_match == "green"
-    over = hud_state(
-        speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.95,
-        points=[_point()], reference_brake=0.80,
-    )
-    assert over.brake_match == "amber"
-    cruise = hud_state(speed_mps=52, lap_dist_m=100, length_m=4000, brake=0, points=[_point()])
-    assert cruise.show_brake_bar is False
-    at_point = hud_state(speed_mps=48, lap_dist_m=500, length_m=4000, brake=0.2, points=[_point()])
-    assert 0.85 <= at_point.target_brake <= 0.92
+    fast = hud_state(speed_mps=50, **common)
+    milder = hud_state(speed_mps=40, **common)
+    slower = hud_state(speed_mps=34, **common)
+    assert fast.show_brake_bar and milder.show_brake_bar
+    assert fast.target_brake > milder.target_brake > 0.50
+    assert slower.target_brake == 0.0
+    assert slower.target_brake < milder.target_brake
 
 
 def test_learning_lap_still_shows_speed():
