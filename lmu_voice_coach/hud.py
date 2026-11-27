@@ -370,7 +370,7 @@ def hud_state(
     """
     del reference_brake, max_decel, lead_s, extra_m, previous_steer
     del throttle_delay_m, reference_throttle, force_gentle, gear
-    from .plan import Pedal, _label, curve_from_points, hold_pedal, pedal_target, ramp_positive
+    from .plan import Pedal, RearSlide, _label, curve_from_points, hold_pedal, pedal_target, ramp_positive
 
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
     if latch is not None and now_t is not None and latch.frame_t == now_t and isinstance(latch.cached, HudState):
@@ -387,6 +387,13 @@ def hud_state(
         near_apex = abs(to_apex) < 90.0
         if near_apex:
             corner = chosen.name
+    rear_loose = None
+    if latch is not None:
+        tracker = getattr(latch, "rear_slide", None)
+        if not isinstance(tracker, RearSlide):
+            tracker = RearSlide()
+            latch.rear_slide = tracker
+        rear_loose = tracker.update(now_t, steer, yaw_rate, speed_mps, lat_g, rear_slip)
     if in_pits:
         plan_signed, word, reason = 0.0, "STEADY", ""
         phase = "cruise"
@@ -410,6 +417,7 @@ def hud_state(
             front_slip=front_slip,
             throttle=throttle,
             slip_rising=slip_rising,
+            rear_loose=rear_loose,
         )
         raw = ramp_positive(latch, now_t, raw, lat_g, steer)
         shown = hold_pedal(latch, now_t, raw)

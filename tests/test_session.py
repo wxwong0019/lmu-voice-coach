@@ -166,3 +166,81 @@ def test_advice_carry_and_throttle_still_exist():
     assert slow.tip is not None and slow.tip.kind == "carry_speed"
     late = compare_metrics(metrics(throttle_dist_m=660), metrics(throttle_dist_m=700), 4000)
     assert late.tip is not None and late.tip.kind == "throttle_earlier"
+
+
+def _along(builder, *, start_t, start_dist, n, lap, last_lap, pits=0, invalid_at=-1, step=5.0):
+    from lmu_voice_coach.trace import LapBuilder
+
+    assert isinstance(builder, LapBuilder)
+    for i in range(n):
+        builder.push(
+            sample(
+                t=start_t + i * 0.05,
+                lap_dist_m=start_dist + i * step,
+                lap_number=lap,
+                last_lap_time_s=last_lap,
+                in_pits=i < pits,
+                lap_invalid=i == invalid_at,
+                track_length_m=4000.0,
+                speed_mps=40.0,
+            )
+        )
+
+
+def test_out_lap_and_invalid_lap_do_not_count_and_a_restart_does_not_join_them():
+    """Pit, a game-invalid flag, and a session restart each close on their own.
+
+    A restart used to leave the open lap in the builder. The next crossing
+    then published one lap made of both sessions, and a clock that went
+    backwards looked like the same crossing so the new finish was dropped.
+    """
+    from lmu_voice_coach.trace import LapBuilder
+
+    pits = LapBuilder()
+    _along(pits, start_t=1.0, start_dist=3000.0, n=6, lap=1, last_lap=0.0, pits=6)
+    _along(pits, start_t=2.0, start_dist=3200.0, n=10, lap=1, last_lap=0.0)
+    out = pits.push(sample(t=3.0, lap_dist_m=15.0, lap_number=2, last_lap_time_s=95.0, track_length_m=4000.0))
+    assert out is not None
+    assert out.valid is False
+    assert out.reason == "out-lap"
+
+    invalid = LapBuilder()
+    _along(invalid, start_t=1.0, start_dist=3000.0, n=12, lap=1, last_lap=0.0, invalid_at=4)
+    flagged = invalid.push(sample(t=3.0, lap_dist_m=15.0, lap_number=2, last_lap_time_s=95.0, track_length_m=4000.0))
+    assert flagged is not None
+    assert flagged.valid is False
+    assert flagged.reason == "game-invalidated"
+
+    # Clock rewinds in the first half of the lap. The open samples are not a finish.
+    restarted = LapBuilder()
+    _along(restarted, start_t=100.0, start_dist=1000.0, n=20, lap=2, last_lap=90.0)
+    dropped = restarted.push(sample(t=0.2, lap_dist_m=0.0, lap_number=0, last_lap_time_s=0.0, track_length_m=4000.0))
+    assert dropped is None
+    _along(restarted, start_t=5.0, start_dist=3000.0, n=20, lap=1, last_lap=0.0)
+    nxt = restarted.push(sample(t=7.0, lap_dist_m=20.0, lap_number=2, last_lap_time_s=80.0, track_length_m=4000.0))
+    assert nxt is not None
+    # Twenty samples cannot cover the lap, so it does not become a valid time.
+    # What matters is that none of the pre-restart samples are in it.
+    assert nxt.lap_time_s == 80.0
+    assert nxt.samples[0].t < 1.0
+    assert all(item.t < 20.0 for item in nxt.samples)
+
+    # Lap counter back to 0 and the car sent to the line, clock still running.
+    garage = LapBuilder()
+    _along(garage, start_t=50.0, start_dist=1500.0, n=20, lap=3, last_lap=88.0)
+    assert garage.push(sample(t=60.0, lap_dist_m=10.0, lap_number=0, last_lap_time_s=0.0, track_length_m=4000.0)) is None
+    assert len(garage.samples) == 1
+
+    # A lap that already crossed, still waiting on mLastLapTime, must not take
+    # the next session's time. It is closed as restarted, on its own.
+    waiting = LapBuilder()
+    _along(waiting, start_t=10.0, start_dist=3000.0, n=20, lap=1, last_lap=90.0)
+    assert waiting.push(sample(t=12.0, lap_dist_m=20.0, lap_number=2, last_lap_time_s=90.0, track_length_m=4000.0)) is None
+    flushed = waiting.push(sample(t=0.4, lap_dist_m=0.0, lap_number=0, last_lap_time_s=0.0, track_length_m=4000.0))
+    assert flushed is not None
+    assert flushed.valid is False
+    assert flushed.reason == "session restarted"
+    later = waiting.push(sample(t=8.0, lap_dist_m=40.0, lap_number=1, last_lap_time_s=70.0, track_length_m=4000.0))
+    assert later is None
+    assert flushed.reason == "session restarted"
+    assert flushed.lap_time_s != 70.0
