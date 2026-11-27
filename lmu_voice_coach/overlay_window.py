@@ -10,12 +10,15 @@ from __future__ import annotations
 import ctypes
 import os
 import tkinter as tk
+import tkinter.font as tkfont
 
 from .log import log_line
 from .overlay import clamp_opacity, clamp_scale, normalise_hotkey
 
 BASE_W = 560
 BASE_H = 168
+# Words that explain a coast. They sit on the cue line, not under it.
+SUBREASONS = frozenset({"grip", "too fast", "slide"})
 TICK_MS = 32  # just over 30 Hz, in step with the coach loop
 KEY = "#010203"
 PANEL = "#14181f"
@@ -30,6 +33,39 @@ AHEAD = "#7dcea0"
 BEHIND = "#e07a5f"
 
 _ACCENT = {"red": BRAKE, "green": GREEN, "amber": AMBER, "neutral": TEXT}
+
+
+def is_subreason(hint: str, reason: str = "") -> bool:
+    """True when the small label is why the cue says what it says, not a speed or a percent."""
+    text = (hint or "").strip()
+    if not text:
+        return False
+    if text.casefold() in SUBREASONS:
+        return True
+    extra = (reason or "").strip()
+    return bool(extra) and text == extra
+
+
+def subreason_origin(
+    headline_x: int,
+    headline_top: int,
+    headline_w: int,
+    headline_h: int,
+    reason_h: int,
+    gap: int,
+) -> tuple[int, int]:
+    """Top-left of a sub-reason, on the cue line and clear of the word."""
+    x = int(headline_x) + max(0, int(headline_w)) + max(0, int(gap))
+    y = int(headline_top) + max(0, (int(headline_h) - int(reason_h)) // 2)
+    return x, y
+
+
+def fit_subreason_size(measure, text: str, room: int, start: int, minimum: int = 9) -> int:
+    """Shrink the reason until it fits. ``measure(size, text)`` returns a pixel width."""
+    size = max(minimum, int(start))
+    while size > minimum and measure(size, text) > room:
+        size -= 1
+    return size
 
 
 def _size(scale: float) -> tuple[int, int]:
@@ -225,18 +261,25 @@ class OverlayWindow:
 
     def _render(self, inputs, scale: float) -> None:
         assert self.canvas is not None and self.win is not None
-        width, height = _size(scale)
-        if (width, height) != self._box:
-            self._box = (width, height)
-            self.canvas.configure(width=width, height=height)
-            self._place()
-        canvas = self.canvas
+        base_w, height = _size(scale)
         s = scale
         margin = max(8, int(10 * s))
         pad = margin + max(8, int(12 * s))
         speed_size = max(18, int(28 * s))
         head_size = max(22, int(36 * s))
         small = max(9, int(11 * s))
+        speed = str(int(round(max(0.0, float(getattr(inputs, "speed_mps", 0.0))) * 3.6)))
+        unit = getattr(inputs, "speed_unit", "km/h")
+        if unit == "mph":
+            speed = str(int(round(max(0.0, float(getattr(inputs, "speed_mps", 0.0))) * 2.237)))
+        headline = getattr(inputs, "headline", "") or speed
+        hint = getattr(inputs, "hint", "") or ""
+        width = self._width_for(inputs, headline, hint, speed, base_w, margin, pad, speed_size, head_size, s)
+        if (width, height) != self._box:
+            self._box = (width, height)
+            self.canvas.configure(width=width, height=height)
+            self._place()
+        canvas = self.canvas
         accent = _ACCENT.get(getattr(inputs, "accent", "neutral"), TEXT)
         # The margin stays the color key so the corners are transparent.
         canvas.configure(bg=KEY)
@@ -246,30 +289,27 @@ class OverlayWindow:
             outline=AMBER if self._adjust else "",
             width=max(1, int(2 * s)) if self._adjust else 0,
         )
-        speed = str(int(round(max(0.0, float(getattr(inputs, "speed_mps", 0.0))) * 3.6)))
-        unit = getattr(inputs, "speed_unit", "km/h")
-        if unit == "mph":
-            speed = str(int(round(max(0.0, float(getattr(inputs, "speed_mps", 0.0))) * 2.237)))
-        headline = getattr(inputs, "headline", "") or speed
-        hint = getattr(inputs, "hint", "") or ""
         nxt = getattr(inputs, "next_line", "") or ""
         canvas.coords(self._ids["speed"], pad, margin + int(8 * s))
         canvas.itemconfigure(self._ids["speed"], text=speed, fill=TEXT, font=("Segoe UI", speed_size, "bold"))
-        canvas.coords(self._ids["headline"], pad + int(90 * s), margin + int(6 * s))
-        canvas.itemconfigure(self._ids["headline"], text=headline, fill=accent, font=("Segoe UI", head_size, "bold"))
-        canvas.coords(self._ids["hint"], pad + int(90 * s), margin + int(52 * s))
-        canvas.itemconfigure(self._ids["hint"], text=hint, fill=accent, font=("Segoe UI", small, "bold"))
-        self._pedal_bar(inputs, width, height, margin, pad, s)
+        headline_top = margin + int(6 * s)
+        headline_x = self._headline_x(inputs, speed, pad, speed_size, s)
         if getattr(inputs, "draw_arrow", False):
             ax = pad + int(86 * s)
             ay = margin + int(18 * s)
             ah = max(12, int(16 * s))
             canvas.coords(self._ids["arrow"], ax, ay, ax, ay + ah, ax + int(12 * s), ay + ah / 2)
             canvas.itemconfigure(self._ids["arrow"], state="normal", fill=accent)
-            canvas.coords(self._ids["headline"], ax + int(16 * s), margin + int(6 * s))
+            headline_x = ax + int(16 * s)
         else:
             canvas.itemconfigure(self._ids["arrow"], state="hidden")
-            canvas.coords(self._ids["headline"], pad + int(90 * s), margin + int(6 * s))
+        canvas.coords(self._ids["headline"], headline_x, headline_top)
+        canvas.itemconfigure(self._ids["headline"], text=headline, fill=accent, font=("Segoe UI", head_size, "bold"))
+        self._place_hint(inputs, hint, accent, headline, headline_x, headline_top, head_size, small, width, margin, s)
+        self._pedal_bar(inputs, width, height, margin, pad, s)
+        canvas.tag_raise(self._ids["headline"])
+        canvas.tag_raise(self._ids["hint"])
+        canvas.tag_raise(self._ids["speed"])
         canvas.coords(self._ids["next"], pad, margin + int(78 * s))
         canvas.itemconfigure(self._ids["next"], text=nxt if nxt.startswith("next") else "", font=("Segoe UI", small))
         canvas.coords(self._ids["move"], width - margin, height - margin)
@@ -282,6 +322,67 @@ class OverlayWindow:
                 f"overlay draw: phase={state[0]} headline={headline!r} hint={hint!r} "
                 f"speed={speed} pos={self.win.winfo_x()},{self.win.winfo_y()} size={width}x{height}"
             )
+
+    def _ui_font(self, size: int) -> tkfont.Font:
+        return tkfont.Font(root=self.root, family="Segoe UI", size=int(size), weight="bold")
+
+    def _headline_x(self, inputs, speed: str, pad: int, speed_size: int, scale: float) -> int:
+        """Keep the cue clear of the speed number. An arrow still shifts it further right."""
+        column = pad + int(90 * scale)
+        speed_w = self._ui_font(speed_size).measure(speed)
+        clear = pad + speed_w + max(12, int(16 * scale))
+        return max(column, clear)
+
+    def _width_for(
+        self, inputs, headline: str, hint: str, speed: str, base_w: int,
+        margin: int, pad: int, speed_size: int, head_size: int, scale: float,
+    ) -> int:
+        """Widen the card when a sub-reason would otherwise run off the right edge."""
+        if not is_subreason(hint, getattr(inputs, "reason", "")):
+            return base_w
+        headline_x = self._headline_x(inputs, speed, pad, speed_size, scale)
+        if getattr(inputs, "draw_arrow", False):
+            headline_x = pad + int(86 * scale) + int(16 * scale)
+        gap = max(10, int(14 * scale))
+        head_w = self._ui_font(head_size).measure(headline)
+        start = max(11, int(head_size * 0.46))
+
+        def measure(size: int, text: str) -> int:
+            return self._ui_font(size).measure(text)
+
+        room = base_w - margin - (headline_x + head_w + gap)
+        size = fit_subreason_size(measure, hint, max(0, room), start)
+        used = headline_x + head_w + gap + measure(size, hint) + margin
+        return max(base_w, int(used))
+
+    def _place_hint(
+        self, inputs, hint: str, accent: str, headline: str, headline_x: int, headline_top: int,
+        head_size: int, small: int, width: int, margin: int, scale: float,
+    ) -> None:
+        """A sub-reason sits on the cue line. A speed or a percent stays under the word."""
+        assert self.canvas is not None
+        canvas = self.canvas
+        if is_subreason(hint, getattr(inputs, "reason", "")):
+            gap = max(10, int(14 * scale))
+            head_font = self._ui_font(head_size)
+            head_w = head_font.measure(headline)
+            head_h = head_font.metrics("linespace")
+            start = max(11, int(head_size * 0.46))
+            room = width - margin - (headline_x + head_w + gap)
+
+            def measure(size: int, text: str) -> int:
+                return self._ui_font(size).measure(text)
+
+            size = fit_subreason_size(measure, hint, max(0, room), start)
+            reason_font = self._ui_font(size)
+            left, top = subreason_origin(headline_x, headline_top, head_w, head_h, reason_font.metrics("linespace"), gap)
+            canvas.coords(self._ids["hint"], left, top)
+            canvas.itemconfigure(
+                self._ids["hint"], text=hint, fill=accent, font=("Segoe UI", size, "bold"), anchor="nw",
+            )
+            return
+        canvas.coords(self._ids["hint"], headline_x, headline_top + int(46 * scale))
+        canvas.itemconfigure(self._ids["hint"], text=hint, fill=accent, font=("Segoe UI", small, "bold"), anchor="nw")
 
     def _pedal_bar(self, inputs, width: int, height: int, margin: int, pad: int, scale: float) -> None:
         """One horizontal pedal. Center is coast, brake fills left, throttle fills right."""
