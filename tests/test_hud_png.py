@@ -59,23 +59,35 @@ def _pedal(state, **overrides):
     return HudState(**values)
 
 
+def _blend(fg, bg, alpha: float) -> tuple[int, int, int]:
+    return tuple(int(round(alpha * f + (1 - alpha) * b)) for f, b in zip(fg, bg))
+
+
 def _draw_pedal(draw, state) -> None:
-    left, right, top, bottom = 36, 600, 108, 162
+    left, right, top, bottom = 36, 600, 108, 166
     mid = (left + right) / 2
     half = (right - left) / 2
-    draw.rectangle((left, top, right, bottom), fill=(44, 51, 60))
-    draw.line((mid, top, mid, bottom), fill=(140, 148, 156), width=2)
+    track = (44, 51, 60)
+    draw.rectangle((left, top, right, bottom), fill=track)
+    zone = _blend((255, 255, 255), track, 0.40)
+    if state.target_brake >= state.target_throttle:
+        mark = mid - half * state.target_brake
+        if mid - mark > 1:
+            draw.rectangle((mark, top, mid, bottom), fill=zone)
+    else:
+        mark = mid + half * state.target_throttle
+        if mark - mid > 1:
+            draw.rectangle((mid, top, mark, bottom), fill=zone)
     match = state.pedal_match
     brake_color = (255, 109, 92) if match == "good" else (224, 138, 58)
     gas_color = (141, 255, 180) if match == "good" else (224, 138, 58)
+    inset = 6
     if state.live_brake > 0:
-        draw.rectangle((mid - half * state.live_brake, top, mid, bottom), fill=brake_color if state.live_brake >= state.live_throttle else (224, 122, 95))
+        color = brake_color if state.live_brake >= state.live_throttle else (224, 122, 95)
+        draw.rectangle((mid - half * state.live_brake, top + inset, mid, bottom - inset), fill=color)
     if state.live_throttle > 0:
-        draw.rectangle((mid, top, mid + half * state.live_throttle, bottom), fill=gas_color if state.live_throttle > state.live_brake else (125, 206, 160))
-    if state.target_brake >= state.target_throttle:
-        mark = mid - half * state.target_brake
-    else:
-        mark = mid + half * state.target_throttle
+        color = gas_color if state.live_throttle > state.live_brake else (125, 206, 160)
+        draw.rectangle((mid, top + inset, mid + half * state.live_throttle, bottom - inset), fill=color)
     draw.rectangle((mark - 5, top - 16, mark + 5, bottom + 16), fill=(255, 255, 255))
 
 
@@ -96,7 +108,6 @@ def render_hud_png(state, path: Path) -> None:
         text_x = 176
     draw.text((text_x, 28), state.headline, fill=color, font=big)
     draw.text((160, 90), state.hint, fill=color, font=small)
-    draw.text((36, 150), state.next_line or state.hint, fill=(180, 190, 200), font=small)
     if state.show_pedal:
         _draw_pedal(draw, state)
     path.parent.mkdir(parents=True, exist_ok=True)

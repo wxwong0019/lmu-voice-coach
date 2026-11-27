@@ -25,6 +25,7 @@ AMBER = "#f0b429"
 GREEN = "#7dcea0"
 BRAKE = "#e07a5f"
 BAR = "#2c333c"
+ZONE = "#80868a"  # white at 40% over the bar, since Tk has no alpha
 AHEAD = "#7dcea0"
 BEHIND = "#e07a5f"
 
@@ -269,8 +270,8 @@ class OverlayWindow:
         else:
             canvas.itemconfigure(self._ids["arrow"], state="hidden")
             canvas.coords(self._ids["headline"], pad + int(90 * s), margin + int(6 * s))
-        canvas.coords(self._ids["next"], pad, height - margin - int(4 * s))
-        canvas.itemconfigure(self._ids["next"], text=nxt or getattr(inputs, "bar_label", ""), font=("Segoe UI", small))
+        canvas.coords(self._ids["next"], pad, margin + int(78 * s))
+        canvas.itemconfigure(self._ids["next"], text=nxt if nxt.startswith("next") else "", font=("Segoe UI", small))
         canvas.coords(self._ids["move"], width - margin, height - margin)
         canvas.itemconfigure(self._ids["move"], text="drag · scroll" if self._adjust else "", font=("Segoe UI", small))
         _clip_to_card(self.win, margin, width, height)
@@ -302,24 +303,32 @@ class OverlayWindow:
         half = (right - left) / 2
         canvas.coords(self._ids["bar_bg"], left, top, right, top + thick)
         canvas.itemconfigure(self._ids["bar_bg"], fill=BAR)
+        target_brake = min(1.0, max(0.0, float(getattr(inputs, "target_brake", 0.0))))
+        target_throttle = min(1.0, max(0.0, float(getattr(inputs, "target_throttle", 0.0))))
+        if target_brake >= target_throttle:
+            mark_x = mid - half * target_brake
+            zone_left, zone_right = mark_x, mid
+        else:
+            mark_x = mid + half * target_throttle
+            zone_left, zone_right = mid, mark_x
+        if zone_right - zone_left < 1:
+            canvas.coords(self._ids["guide_bg"], 0, 0, 0, 0)
+        else:
+            canvas.coords(self._ids["guide_bg"], zone_left, top, zone_right, top + thick)
+            canvas.itemconfigure(self._ids["guide_bg"], fill=ZONE)
         match = getattr(inputs, "pedal_match", "amber")
         bright = match == "good"
         live_brake = min(1.0, max(0.0, float(getattr(inputs, "live_brake", 0.0))))
         live_throttle = min(1.0, max(0.0, float(getattr(inputs, "live_throttle", 0.0))))
         brake_color = "#ff6d5c" if bright and live_brake >= live_throttle else ("#e08a3a" if match == "amber" and live_brake >= live_throttle else BRAKE)
         gas_color = "#8dffb4" if bright and live_throttle > live_brake else ("#e08a3a" if match == "amber" and live_throttle > live_brake else GREEN)
-        canvas.coords(self._ids["guide"], mid - half * live_brake, top, mid, top + thick)
+        inset = max(4, int(5 * scale))
+        canvas.coords(self._ids["guide"], mid - half * live_brake, top + inset, mid, top + thick - inset)
         canvas.itemconfigure(self._ids["guide"], fill=brake_color, outline="")
-        canvas.coords(self._ids["pedal_throttle"], mid, top, mid + half * live_throttle, top + thick)
+        canvas.coords(self._ids["pedal_throttle"], mid, top + inset, mid + half * live_throttle, top + thick - inset)
         canvas.itemconfigure(self._ids["pedal_throttle"], fill=gas_color, outline="")
         canvas.coords(self._ids["pedal_center"], mid - 1, top, mid + 1, top + thick)
         canvas.itemconfigure(self._ids["pedal_center"], fill=MUTED)
-        target_brake = float(getattr(inputs, "target_brake", 0.0))
-        target_throttle = float(getattr(inputs, "target_throttle", 0.0))
-        if target_brake >= target_throttle:
-            mark_x = mid - half * target_brake
-        else:
-            mark_x = mid + half * target_throttle
         reach = int(14 * scale)
         width_px = max(5, int(6 * scale))
         canvas.coords(
@@ -327,7 +336,8 @@ class OverlayWindow:
             mark_x - width_px, top - reach, mark_x + width_px, top + thick + reach,
         )
         canvas.itemconfigure(self._ids["guide_mark"], fill="#ffffff")
-        for name in ("guide_ghost", "bar", "guide_bg", "tick_b50", "tick_b100", "tick_t30", "tick_t60", "tick_t100"):
+        canvas.tag_raise(self._ids["guide_mark"])
+        for name in ("guide_ghost", "bar", "tick_b50", "tick_b100", "tick_t30", "tick_t60", "tick_t100"):
             canvas.coords(self._ids[name], 0, 0, 0, 0)
 
     def _press(self, event) -> None:
