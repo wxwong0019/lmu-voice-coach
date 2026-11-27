@@ -226,6 +226,8 @@ def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
         wheels=vehicle.mWheels,
         abs_active=bool(vehicle.mABSActive),
         pit_bit=bool(int(vehicle.mCurrentSector) & 0x80000000),
+        yaw_rate=float(vehicle.mLocalRot.y),
+        lat_g=float(vehicle.mLocalAccel.x) / 9.81,
         source=LMU_NAME,
     )
     if not in_realtime:
@@ -396,6 +398,8 @@ def _sample_from_parts(**kwargs) -> Sample:
         track_edge_m=kwargs["edge"],
         front_slip=front,
         rear_slip=rear,
+        yaw_rate=float(kwargs.get("yaw_rate", 0.0)),
+        lat_g=float(kwargs.get("lat_g", 0.0)),
         abs_active=kwargs["abs_active"],
         source=kwargs["source"],
     )

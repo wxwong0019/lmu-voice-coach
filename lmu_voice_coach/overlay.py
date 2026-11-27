@@ -96,6 +96,10 @@ class OverlayInputs:
     brake_match: str = "dim"
     show_brake_bar: bool = False
     draw_arrow: bool = False
+    live_throttle: float = 0.0
+    target_throttle: float = 0.0
+    show_throttle_bar: bool = False
+    throttle_match: str = "dim"
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +294,23 @@ def _lap_clock(samples, sample) -> tuple[float | None, float | None]:
     return elapsed, start.lap_dist_m
 
 
+def _corner_name(points, dist: float, length: float) -> str:
+    if not points:
+        return ""
+    from .hud import _active
+
+    chosen, _brake, _apex, _throttle = _active(points, dist, length)
+    return chosen.name
+
+
+def _throttle_delay(session, points, dist: float, length: float) -> float:
+    return float(getattr(session, "_throttle_delay", {}).get(_corner_name(points, dist, length), 0.0))
+
+
+def _force_gentle(session, points, dist: float, length: float) -> bool:
+    return _corner_name(points, dist, length) in getattr(session, "_throttle_gentle", set())
+
+
 def _lead_extra(session, points, dist: float, length: float) -> float:
     if not points:
         return 0.0
@@ -342,6 +363,14 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         max_decel=max_decel,
         lead_s=getattr(settings, "brake_lead_s", 0.5),
         extra_m=_lead_extra(session, points, dist, length),
+        throttle=0.0 if sample is None else sample.throttle,
+        steer=0.0 if sample is None else sample.steering,
+        previous_steer=getattr(session, "_last_steer", None),
+        yaw_rate=0.0 if sample is None else sample.yaw_rate,
+        rear_slip=0.0 if sample is None else sample.rear_slip,
+        lat_g=0.0 if sample is None else sample.lat_g,
+        throttle_delay_m=_throttle_delay(session, points, dist, length),
+        force_gentle=_force_gentle(session, points, dist, length),
     )
     hud_fields = dict(
         speed_mps=speed,
@@ -361,6 +390,10 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         brake_match=state.brake_match,
         show_brake_bar=state.show_brake_bar,
         draw_arrow=state.draw_arrow,
+        live_throttle=state.live_throttle,
+        target_throttle=state.target_throttle,
+        show_throttle_bar=state.show_throttle_bar,
+        throttle_match=state.throttle_match,
     )
     if sample is None or sample.track_length_m <= 100 or not points:
         return OverlayInputs(

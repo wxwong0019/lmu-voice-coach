@@ -74,6 +74,9 @@ class CoachSession:
     _calls_done: set[str] = field(default_factory=set)
     _brake_earlier: dict[str, float] = field(default_factory=dict)
     _missed: set[str] = field(default_factory=set)
+    _throttle_delay: dict[str, float] = field(default_factory=dict)
+    _throttle_gentle: set[str] = field(default_factory=set)
+    _last_steer: float = 0.0
 
     def load_reference(self, trace: LapTrace, lap_time_s: float) -> None:
         self.reference = trace
@@ -161,7 +164,23 @@ class CoachSession:
             learning=not points,
             lead_s=self.settings.brake_lead_s,
             extra_m=extra,
+            throttle=sample.throttle,
+            steer=sample.steering,
+            previous_steer=self._last_steer,
+            yaw_rate=sample.yaw_rate,
+            rear_slip=sample.rear_slip,
+            lat_g=sample.lat_g,
+            throttle_delay_m=self._throttle_delay.get(chosen.name, 0.0) if points else 0.0,
+            force_gentle=bool(points and chosen.name in self._throttle_gentle),
         )
+        self._last_steer = sample.steering
+        if state.phase == "ease" and state.corner_name:
+            key = f"{sample.lap_number}:{state.corner_name}:thr"
+            if key not in self._missed:
+                self._missed.add(key)
+                name = state.corner_name
+                self._throttle_delay[name] = min(40.0, self._throttle_delay.get(name, 0.0) + 15.0)
+                self._throttle_gentle.add(name)
         if not self.settings.voice_calls and not self.settings.voice_beeps:
             return []
         to_brake = 0.0

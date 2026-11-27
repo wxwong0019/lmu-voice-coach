@@ -71,6 +71,10 @@ class HudState:
     show_brake_bar: bool = False
     draw_arrow: bool = False
     seconds_to_cue: float = 0.0
+    live_throttle: float = 0.0
+    target_throttle: float = 0.0
+    show_throttle_bar: bool = False
+    throttle_match: str = "dim"
 
 
 def _ahead(target: float, car: float, length: float) -> float:
@@ -183,6 +187,49 @@ def target_brake_pressure(
     return _clamp01(required / capable)
 
 
+def oversteer(steer: float, yaw_rate: float, speed_mps: float, rear_slip: float, lat_g: float) -> bool:
+    """Rear slip, or yaw spinning faster than the wheel and speed would suggest."""
+    if rear_slip > 4.0:
+        return True
+    expected = steer * min(1.0, max(speed_mps, 0.0) / 20.0)
+    excess = abs(yaw_rate) - abs(expected)
+    same_way = yaw_rate * steer >= 0 or abs(steer) < 0.08
+    if excess > 0.35 and abs(yaw_rate) > 0.45 and same_way:
+        return True
+    return abs(lat_g) > 1.5 and rear_slip > 2.5
+
+
+def throttle_advice(
+    *,
+    steer: float,
+    previous_steer: float | None,
+    yaw_rate: float,
+    speed_mps: float,
+    rear_slip: float,
+    lat_g: float,
+    reference_speed: float | None,
+    to_throttle: float,
+    delay_m: float,
+    force_gentle: bool,
+) -> tuple[str, float, str]:
+    """Stage, target pedal, colour. Full only when the wheel is nearly straight and unwinding."""
+    if oversteer(steer, yaw_rate, speed_mps, rear_slip, lat_g):
+        hot = rear_slip > 6.0 or abs(yaw_rate) > 0.8
+        return "ease", 0.12, "red" if hot else "amber"
+    if reference_speed is not None and speed_mps > reference_speed + 2.0:
+        return "wait", 0.0, "amber"
+    if delay_m > 0 and to_throttle > -delay_m:
+        return "gentle", 0.30, "green"
+    lock = abs(steer)
+    unwinding = previous_steer is None or lock <= abs(previous_steer) + 0.015
+    if force_gentle or lock >= 0.20 or not unwinding:
+        span = min(0.45, max(0.0, lock - 0.15))
+        return "gentle", max(0.20, 0.40 - span), "green"
+    if lock >= 0.15:
+        return "more", 0.65, "green"
+    return "full", 1.0, "green"
+
+
 def hud_state(
     *,
     speed_mps: float,
@@ -197,6 +244,14 @@ def hud_state(
     max_decel: float | None = None,
     lead_s: float = DEFAULT_LEAD_S,
     extra_m: float = 0.0,
+    throttle: float = 0.0,
+    steer: float = 0.0,
+    previous_steer: float | None = None,
+    yaw_rate: float = 0.0,
+    rear_slip: float = 0.0,
+    lat_g: float = 0.0,
+    throttle_delay_m: float = 0.0,
+    force_gentle: bool = False,
 ) -> HudState:
     """One frame of the HUD. Always includes the current speed."""
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
@@ -303,12 +358,35 @@ def hud_state(
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         )
     if to_throttle > -25.0:
-        following = _next_after(points, point, length_m)
-        gap = 999.0 if following is None else _ahead(following.brake_m, point.throttle_m, length_m)
-        style = "gentle" if gap < 120 else "full"
+        style, target_thr, colour = throttle_advice(
+            steer=steer,
+            previous_steer=previous_steer,
+            yaw_rate=yaw_rate,
+            speed_mps=speed_mps,
+            rear_slip=rear_slip,
+            lat_g=lat_g,
+            reference_speed=reference_speed,
+            to_throttle=to_throttle,
+            delay_m=throttle_delay_m,
+            force_gentle=force_gentle,
+        )
+        live_thr = _clamp01(throttle)
+        show_thr = style != "wait"
+        thr_match = "red" if style == "ease" and colour == "red" else "amber" if style in ("ease", "wait") else brake_match(live_thr, target_thr)
+        thr = dict(live_throttle=live_thr, target_throttle=target_thr if show_thr else 0.0, show_throttle_bar=show_thr, throttle_match=thr_match)
+        if style == "ease":
+            return HudState(
+                "ease", speed_mps, speed_text, "EASE OFF", "rear sliding", "",
+                0.0, "", 0.0, colour, point.target_mps, point.name, **thr,
+            )
+        if style == "wait":
+            return HudState(
+                "hold", speed_mps, speed_text, "WAIT", "too fast", "",
+                0.0, "", 0.0, "amber", point.target_mps, point.name, **thr,
+            )
         return HudState(
             "throttle", speed_mps, speed_text, "THROTTLE", style, "",
-            1.0, style, 0.0, "green", point.target_mps, point.name,
+            1.0, style, 0.0, "green", point.target_mps, point.name, **thr,
         )
     return HudState(
         "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
@@ -462,7 +540,10 @@ def voice_events(
             spoken.add(f"{state.corner_name}:speed")
             number = state.headline if state.headline.replace(" ", "").isdigit() else state.speed_text
             events.append((number, "call"))
-        elif state.phase == "throttle" and f"{state.corner_name}:throttle" not in spoken:
+        elif state.phase == "ease" and f"{state.corner_name}:ease" not in spoken:
+            spoken.add(f"{state.corner_name}:ease")
+            events.append(("ease off", "call"))
+        elif state.phase == "throttle" and state.hint != "wait" and f"{state.corner_name}:throttle" not in spoken:
             spoken.add(f"{state.corner_name}:throttle")
-            events.append(("throttle", "call"))
+            events.append(("throttle" if state.hint == "full" else state.hint, "call"))
     return events, mark

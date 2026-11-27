@@ -29,7 +29,9 @@ def _state(name: str):
     if name == "ok":
         return hud_state(speed_mps=26, lap_dist_m=548, brake=0.25, **common)
     if name == "throttle":
-        return hud_state(speed_mps=30, lap_dist_m=590, brake=0, **common)
+        return hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.35, steer=0.05, previous_steer=0.3, **common)
+    if name == "ease":
+        return hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.8, steer=0.25, rear_slip=7.0, yaw_rate=1.1, **common)
     if name == "cruise":
         return hud_state(speed_mps=52, lap_dist_m=100, brake=0, **common)
     return hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
@@ -45,7 +47,7 @@ def render_hud_png(state, path: Path) -> None:
     except TypeError:
         big = small = ImageFont.load_default()
     color = COLORS.get(state.accent, COLORS["neutral"])
-    pedal = COLORS.get(state.brake_match, (90, 98, 110))
+    pedal = COLORS.get(state.throttle_match if state.show_throttle_bar else state.brake_match, (90, 98, 110))
     draw.text((36, 36), state.speed_text, fill=(244, 241, 234), font=big)
     text_x = 160
     if state.draw_arrow:
@@ -58,11 +60,11 @@ def render_hud_png(state, path: Path) -> None:
     draw.rectangle((36, 124, 556, 142), fill=(44, 51, 60))
     if bar_w:
         draw.rectangle((36, 124, 36 + bar_w, 142), fill=color)
-    if state.show_brake_bar:
+    if state.show_brake_bar or state.show_throttle_bar:
         left, right, top, bottom = 578, 604, 36, 160
         draw.rectangle((left, top, right, bottom), fill=(44, 51, 60))
-        ghost = bottom - int((bottom - top) * state.target_brake)
-        live = bottom - int((bottom - top) * state.live_brake)
+        ghost = bottom - int((bottom - top) * (state.target_throttle if state.show_throttle_bar else state.target_brake))
+        live = bottom - int((bottom - top) * (state.live_throttle if state.show_throttle_bar else state.live_brake))
         draw.rectangle((left, ghost, right, bottom), fill=(92, 103, 116))
         draw.rectangle((left, live, right, bottom), fill=pedal)
         draw.rectangle((left - 4, ghost - 1, right + 4, ghost + 2), fill=(244, 241, 234))
@@ -73,7 +75,7 @@ def render_hud_png(state, path: Path) -> None:
 def test_each_hud_state_renders(tmp_path: Path):
     out = Path(os.environ["HUD_PNG_DIR"]) if os.environ.get("HUD_PNG_DIR") else tmp_path
     out.mkdir(parents=True, exist_ok=True)
-    for name in ("approach", "brake", "braking", "ok", "throttle", "cruise", "learning"):
+    for name in ("approach", "brake", "braking", "ok", "throttle", "ease", "cruise", "learning"):
         path = out / f"hud-{name}.png"
         render_hud_png(_state(name), path)
         assert path.stat().st_size > 800

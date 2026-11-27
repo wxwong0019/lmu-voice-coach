@@ -76,6 +76,8 @@ class Sample:
     track_edge_m: float = 0.0
     front_slip: float = 0.0
     rear_slip: float = 0.0
+    yaw_rate: float = 0.0
+    lat_g: float = 0.0
     abs_active: bool = False
     source: str = ""
 

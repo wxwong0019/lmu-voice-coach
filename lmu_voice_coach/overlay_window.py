@@ -285,13 +285,19 @@ class OverlayWindow:
         """Live pedal fill with a tick at the reference pressure. Hidden off the brakes."""
         assert self.canvas is not None
         canvas = self.canvas
-        if not getattr(inputs, "show_brake_bar", False):
+        throttle_bar = getattr(inputs, "show_throttle_bar", False) and not getattr(inputs, "show_brake_bar", False)
+        if not getattr(inputs, "show_brake_bar", False) and not throttle_bar:
             for name in ("guide_bg", "guide_ghost", "guide", "guide_mark"):
                 canvas.coords(self._ids[name], 0, 0, 0, 0)
             return
-        live = min(1.0, max(0.0, float(getattr(inputs, "live_brake", 0.0))))
-        target = min(1.0, max(0.0, float(getattr(inputs, "target_brake", 0.0))))
-        color = _ACCENT.get(getattr(inputs, "brake_match", "neutral"), TEXT)
+        if throttle_bar:
+            live = min(1.0, max(0.0, float(getattr(inputs, "live_throttle", 0.0))))
+            target = min(1.0, max(0.0, float(getattr(inputs, "target_throttle", 0.0))))
+            color = _ACCENT.get(getattr(inputs, "throttle_match", "neutral"), GREEN)
+        else:
+            live = min(1.0, max(0.0, float(getattr(inputs, "live_brake", 0.0))))
+            target = min(1.0, max(0.0, float(getattr(inputs, "target_brake", 0.0))))
+            color = _ACCENT.get(getattr(inputs, "brake_match", "neutral"), TEXT)
         top = margin + int(16 * scale)
         bottom = height - margin - int(22 * scale)
         left = width - margin - max(14, int(18 * scale))

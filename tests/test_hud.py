@@ -108,6 +108,46 @@ def test_a_missed_corner_moves_the_next_brake_earlier():
     assert session._brake_earlier.get("Turn 3", 0) >= 12
 
 
+def test_full_throttle_waits_until_the_wheel_is_straight():
+    turned = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.9, steer=0.45, points=[_point()])
+    assert turned.phase == "throttle"
+    assert turned.hint == "gentle"
+    assert 0.20 <= turned.target_throttle <= 0.40
+    assert turned.show_throttle_bar
+    straight = hud_state(
+        speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.5, steer=0.05,
+        previous_steer=0.4, points=[_point()],
+    )
+    assert straight.hint == "full"
+    assert straight.target_throttle == 1.0
+    sliding = hud_state(
+        speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.8, steer=0.2,
+        rear_slip=7.0, yaw_rate=1.1, points=[_point()],
+    )
+    assert sliding.phase == "ease"
+    assert sliding.headline == "EASE OFF"
+    assert sliding.accent in ("amber", "red")
+    assert sliding.target_throttle < 0.2
+    early = hud_state(
+        speed_mps=42, lap_dist_m=590, length_m=4000, brake=0, throttle=0.2, steer=0.02,
+        previous_steer=0.2, reference_speed=32.0, points=[_point()],
+    )
+    assert early.phase == "hold"
+    assert early.headline == "WAIT"
+    assert early.target_throttle == 0.0
+
+
+def test_a_spin_makes_the_next_throttle_cue_gentler():
+    session = CoachSession(settings=Settings(voice_calls=True, voice_beeps=False))
+    session.reference = object()
+    session.corners = [metrics(index=3, name="Turn 3", brake_dist_m=500, apex_dist_m=540, throttle_dist_m=545, min_speed_mps=26.4)]
+    spun = sample(t=9, lap_dist_m=560, speed_mps=32, throttle=0.8, steering=0.3, rear_slip=8.0, yaw_rate=1.2, lap_number=2)
+    texts = [cue.text for cue in session.feed(spun)]
+    assert "ease off" in texts
+    assert session._throttle_delay.get("Turn 3", 0) >= 15
+    assert "Turn 3" in session._throttle_gentle
+
+
 def test_learning_lap_still_shows_speed():
     state = hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
     assert state.phase == "learning"
