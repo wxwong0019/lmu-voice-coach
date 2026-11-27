@@ -187,6 +187,22 @@ def clamp_lead(value: object) -> float:
     return min(1.2, max(0.2, number))
 
 
+def grip_speed(speed_mps: float, yaw_rate: float, kappa: float, lat_limit: float) -> float:
+    """Fastest speed this bend can hold. One formula for the driven line and for live yaw.
+
+    Path curvature and yaw/speed are the same kappa. The limit is sqrt(a / kappa).
+    If the car is already slower than that, the slower speed is kept.
+    """
+    caps: list[float] = []
+    if kappa > 1e-4:
+        caps.append(math.sqrt(lat_limit / kappa))
+    if abs(yaw_rate) > 0.15 and speed_mps > 8.0:
+        caps.append(math.sqrt(lat_limit * speed_mps / abs(yaw_rate)))
+    if not caps:
+        return max(12.0, speed_mps)
+    return max(12.0, min(speed_mps, min(caps)))
+
+
 def speed_over_radius(speed_mps: float, yaw_rate: float, aggression: float = AGGRESSION_DEFAULT, lat_limit_g: float = CLASS_G["gt3"][1]) -> bool:
     """True when this yaw radius cannot hold the current speed at the allowed lateral g.
 
@@ -535,6 +551,7 @@ def hud_state(
                     accent="neutral",
                     target_mps=0.0,
                     corner_name="",
+                    live_brake=_clamp01(brake),
                 ),
                 steer, rear_slip, lat_g, off_track, throttle, 0.0, speed_mps,
                 reference_throttle, reference_speed, latch, aggression, lat_limit_g,
@@ -732,11 +749,6 @@ def _coast_reason(
         return "slide"
     if abs(lat_g) >= max(0.8, lat_limit_g) * share:
         return "grip"
-    # Still above the corner speed on the way in. A higher setting allows less margin.
-    # Only on the way into the corner. A straight half a lap before the apex is not "too fast".
-    margin = 3.0 * (AGGRESSION_DEFAULT / share)
-    if 12.0 < to_apex <= 150.0 and speed > target + margin:
-        return "too fast"
     return ""
 
 
@@ -813,12 +825,37 @@ def _ensure_target(
     lat_limit_g: float = CLASS_G["gt3"][1],
     keep_headline: bool = False,
 ) -> HudState:
-    """A pedal target on every on-track frame. Coast only at the grip limit."""
+    """A pedal target on every on-track frame. Coast only at the grip limit.
+
+    Priority, in order: a slide, a stop already in progress, then a planned
+    brake, then coast at the limit, then throttle. A stop is never rewritten
+    into a throttle word.
+    """
     live_throttle = _clamp01(live_throttle)
     brake = state.target_brake
     headline, hint, accent = state.headline, state.hint, state.accent
     reason = ""
     share = clamp_aggression(aggression)
+    if state.live_brake >= 0.25 and state.speed_mps > 30 and slip < 4.0 and not off:
+        # A stop already in progress. Throttle must not replace it, and a light
+        # lift becomes a full brake once the pedal and the speed are both high.
+        want = "BRAKE" if state.speed_mps > 35 and state.live_brake >= 0.35 else "LIFT"
+        if headline not in ("BRAKE", "READY", "EASE", "WAIT") and not (headline == "LIFT" and want == "LIFT"):
+            headline = want
+            accent = "red" if headline == "BRAKE" else "amber"
+            if latch is not None:
+                latch.full_locked = False
+            return replace(
+                state,
+                headline=headline,
+                hint=hint,
+                accent=accent,
+                live_throttle=live_throttle,
+                target_throttle=0.0,
+                target_brake=max(brake, state.live_brake),
+                show_pedal=True,
+                reason="",
+            )
     braking_word = headline in ("BRAKE", "READY", "LIFT") or state.phase in ("ready", "brake")
     if brake >= 0.12 or braking_word or headline in ("EASE", "WAIT"):
         thr = 0.0 if brake >= 0.12 or braking_word else _cap_throttle(state.target_throttle, steer, slip, off, share)
@@ -827,8 +864,9 @@ def _ensure_target(
         if headline == "STEADY":
             reason = _coast_reason(
                 steer, slip, lat_g, off, state.speed_mps, corner_target, to_apex, share, lat_limit_g,
-            ) or "too fast"
-            hint = reason
+            )
+            if reason:
+                hint = reason
     else:
         reason = _coast_reason(
             steer, slip, lat_g, off, state.speed_mps, corner_target, to_apex, share, lat_limit_g,
@@ -964,6 +1002,8 @@ def _can_cut(previous: str, word: str) -> bool:
     if word in ("READY", "BRAKE", "LIFT") and previous in ("FULL", "MORE", "GENTLE", "STEADY"):
         return True
     if previous == "READY" and word in ("BRAKE", "LIFT"):
+        return True
+    if previous == "LIFT" and word == "BRAKE":
         return True
     if previous == "FULL" and word in ("GENTLE", "MORE", "EASE", "LIFT", "BRAKE", "STEADY"):
         return True
@@ -1216,8 +1256,9 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
         area = abs((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) * 0.5
         kappa = 4.0 * area / (a * b * c)
         speed = usable[i1].speed_mps
+        yaw = abs(getattr(usable[i1], "yaw_rate", 0.0) or 0.0)
         if speed * speed * kappa > lat_limit * 0.55 and kappa > 0.004:
-            curve.append((usable[i1].lap_dist_m, kappa, speed))
+            curve.append((usable[i1].lap_dist_m, kappa, speed, yaw))
     apexes: list[tuple[float, float, float]] = []
     if curve:
         groups: list[list[tuple[float, float, float]]] = [[curve[0]]]
@@ -1227,9 +1268,9 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
             else:
                 groups.append([item])
         for group in groups:
-            apex_m, kappa, speed = max(group, key=lambda row: row[1])
-            target = min(speed, math.sqrt(lat_limit / max(kappa, 1e-4)))
-            apexes.append((apex_m, max(12.0, target), max(speed, target + 8.0)))
+            apex_m, kappa, speed, yaw = max(group, key=lambda row: row[1])
+            target = grip_speed(speed, yaw, kappa, lat_limit)
+            apexes.append((apex_m, target, max(speed, target + 8.0)))
     apexes.extend(_steer_apexes(usable))
     apexes.sort(key=lambda row: row[0])
     kept: list[tuple[float, float, float]] = []
@@ -1270,7 +1311,9 @@ def _steer_apexes(usable) -> list[tuple[float, float, float]]:
             index += 1
         drop = entry - slowest.speed_mps
         if peak_steer >= 0.22 and drop >= 6.0 and entry > 18.0:
-            found.append((slowest.lap_dist_m, slowest.speed_mps, entry))
+            lat_limit = CLASS_G["gt3"][1] * 9.81
+            target = grip_speed(slowest.speed_mps, getattr(slowest, "yaw_rate", 0.0) or 0.0, 0.0, lat_limit)
+            found.append((slowest.lap_dist_m, target, entry))
         index += 1
     return found
 
@@ -1298,10 +1341,10 @@ def reactive_point(
     previous = 0.0 if previous_steer is None else abs(previous_steer)
     turning = lock >= 0.18 and (lock >= 0.28 or lock >= previous + 0.03)
     yawing = abs(yaw_rate) > 0.45 and abs(lat_g) > 0.7
-    # A real stop with nothing mapped. A loaded sweeper is not a stop: the
-    # radius check below decides when the speed is actually too high.
-    hard_stop = brake >= 0.35 and speed_mps > 35.0
-    if not turning and not yawing and not hard_stop:
+    # No pedal-echo and no "tires are loaded" trigger. A corner is a bend
+    # in the line, or a yaw rate. Whether to brake is speed versus that bend.
+    del brake
+    if not turning and not yawing:
         return None
     if abs(yaw_rate) > 0.2 and speed_mps > 8.0:
         radius = speed_mps / abs(yaw_rate)
@@ -1310,9 +1353,8 @@ def reactive_point(
     lat_cap = CLASS_G["gt3"][1] * 9.81
     target = math.sqrt(max(144.0, lat_cap * max(radius, 8.0)))
     target = max(12.0, min(target, speed_mps * 0.9))
-    if hard_stop:
-        # He is already stopping hard. Do not treat the speed he is carrying as the target.
-        target = min(target, max(12.0, speed_mps * 0.62))
+    if abs(yaw_rate) > 0.15 and speed_mps > 8.0:
+        target = min(target, grip_speed(speed_mps, yaw_rate, 0.0, lat_cap))
     if speed_mps < target + 3.0:
         return None
     decel = CLASS_G["gt3"][0] * 9.81 * BEGINNER_DECEL
@@ -1369,12 +1411,16 @@ def _cover_unmapped(
 
 
 def merge_cues(existing: list[CuePoint], fresh: list[CuePoint]) -> list[CuePoint]:
-    """Keep one corner when two estimates sit on the same apex."""
+    """One corner per apex. A later, slower grip speed replaces the carried speed."""
     merged = list(existing)
     for point in fresh:
-        if any(abs(point.apex_m - kept.apex_m) < 45 for kept in merged):
+        match = next((kept for kept in merged if abs(point.apex_m - kept.apex_m) < 45), None)
+        if match is None:
+            merged.append(point)
             continue
-        merged.append(point)
+        if point.target_mps < match.target_mps - 2.0:
+            merged = [item for item in merged if item is not match]
+            merged.append(replace(point, name=match.name))
     merged.sort(key=lambda item: item.apex_m)
     return merged
 
