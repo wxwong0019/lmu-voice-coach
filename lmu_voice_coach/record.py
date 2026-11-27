@@ -41,12 +41,18 @@ class SessionRecorder:
         self._phase = ""
         self._bytes = 0
         self._flushed = 0.0
+        self._aggression = 0.85
+        self._pending_aggression = 0.85
 
     @property
     def active(self) -> bool:
         return self._gz is not None
 
-    def open(self, track: str, car: str) -> Path:
+    def open(self, track: str, car: str, aggression: float | None = None) -> Path:
+        from .hud import clamp_aggression
+
+        if aggression is not None:
+            self._pending_aggression = clamp_aggression(aggression)
         self.close()
         folder = recordings_dir(self.root)
         stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1_000_000:06d}"
@@ -54,7 +60,19 @@ class SessionRecorder:
         self._file = self.path.open("wb")
         self._gz = gzip.GzipFile(fileobj=self._file, mode="wb", compresslevel=6, mtime=0)
         self._phase = ""
-        self._write({"kind": "header", "version": __version__, "track": track, "car": car, "hz": 33})
+        from .hud import AGGRESSION_DEFAULT, clamp_aggression
+
+        self._aggression = round(clamp_aggression(getattr(self, "_pending_aggression", AGGRESSION_DEFAULT)), 3)
+        self._write(
+            {
+                "kind": "header",
+                "version": __version__,
+                "track": track,
+                "car": car,
+                "hz": 33,
+                "aggression": self._aggression,
+            }
+        )
         return self.path
 
     def note_cues(self, rows: list[dict]) -> None:
@@ -70,9 +88,22 @@ class SessionRecorder:
             self._file.close()
             self._file = None
 
-    def write_sample(self, sample: Sample, phase: str = "", headline: str = "") -> None:
+    def write_sample(
+        self,
+        sample: Sample,
+        phase: str = "",
+        headline: str = "",
+        aggression: float | None = None,
+    ) -> None:
         if self._gz is None:
-            self.open(sample.track, sample.car)
+            self.open(sample.track, sample.car, aggression=aggression)
+        elif aggression is not None:
+            from .hud import clamp_aggression
+
+            value = round(clamp_aggression(aggression), 3)
+            if abs(value - self._aggression) > 0.004:
+                self._aggression = value
+                self._write({"kind": "aggression", "value": value})
         assert self._gz is not None
         self._write(
             {
@@ -106,6 +137,7 @@ class SessionRecorder:
                 "abs": int(sample.abs_active),
                 "phase": phase,
                 "head": headline,
+                "agg": self._aggression,
             }
         )
         if phase and phase != self._phase:
@@ -173,7 +205,11 @@ def load_recording(path: Path) -> tuple[list[Sample], list[dict], dict]:
         if kind == "header":
             header = row
         elif kind == "sample":
+            if "agg" in row and "aggression" not in header:
+                header["aggression"] = row["agg"]
             samples.append(_sample_from_row(row))
+        elif kind == "aggression":
+            header["aggression"] = row.get("value", header.get("aggression"))
         elif kind == "cues":
             header["cues"] = row.get("rows") or []
         elif kind == "mark":
@@ -221,6 +257,7 @@ class ReplaySummary:
     stuck_ready_s: list[float] = field(default_factory=list)
     throttle_during_slide: int = 0
     marks: int = 0
+    aggression: float = 0.85
 
     def text(self) -> str:
         if self.brake_leads_s:
@@ -229,11 +266,14 @@ class ReplaySummary:
         else:
             lead = "no brake cue before a pedal application"
         stuck = "none" if not self.stuck_ready_s else ", ".join(f"{item:.1f}s" for item in self.stuck_ready_s)
+        from .hud import aggression_label
+
         return (
             f"samples {self.samples}; {lead}; "
             f"GET READY stuck {stuck}; "
             f"throttle cues during a slide {self.throttle_during_slide}; "
-            f"issue marks {self.marks}"
+            f"issue marks {self.marks}; "
+            f"aggression {aggression_label(self.aggression)}"
         )
 
 
@@ -245,12 +285,15 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
 
     from .hud import cues_from_rows
 
+    from .hud import clamp_aggression
+
     samples, marks, header = load_recording(path)
-    session = CoachSession(settings=Settings(voice_calls=True, voice_beeps=False))
+    aggression = clamp_aggression(header.get("aggression", 0.85))
+    session = CoachSession(settings=Settings(voice_calls=True, voice_beeps=False, aggression=aggression))
     learned = cues_from_rows(header.get("cues") or [])
     if learned:
         session._persistent_cues = learned
-    summary = ReplaySummary(samples=len(samples), marks=len(marks))
+    summary = ReplaySummary(samples=len(samples), marks=len(marks), aggression=aggression)
     rows: list[dict] = []
     ready_started: float | None = None
     brake_t: float | None = None
@@ -273,6 +316,7 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
             in_pits=sample.in_pits,
             gear=sample.gear,
             off_track=sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.5,
+            aggression=aggression,
         )
         if state.phase == "ready":
             if ready_started is None:
@@ -303,6 +347,10 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
                 "steer": f"{sample.steering:.2f}",
                 "rear_slip": f"{sample.rear_slip:.2f}",
                 "cue": cue_text,
+                "reason": state.reason if state.headline == "STEADY" else "",
+                "target_throttle": f"{state.target_throttle:.2f}",
+                "target_brake": f"{state.target_brake:.2f}",
+                "aggression": f"{aggression:.2f}",
             }
         )
     if ready_started is not None and samples and samples[-1].t - ready_started > 3.6:

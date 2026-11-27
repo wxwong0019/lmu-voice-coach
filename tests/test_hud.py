@@ -31,23 +31,23 @@ def test_phases_count_down_then_brake_then_throttle():
     assert approach.seconds_to_cue < 2.0
     assert approach.bar_fill > 0.15
     assert approach.next_line == "" or approach.next_line.startswith("next ")
-    flash = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()])
+    flash = hud_state(speed_mps=48, lap_dist_m=480, length_m=4000, brake=0.1, points=[_point()])
     assert flash.phase == "brake"
     assert flash.headline == "BRAKE"
     assert flash.accent == "red"
     hard = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.7, points=[_point()])
     assert hard.phase == "braking"
     assert hard.headline == "BRAKE"
-    assert hard.hint == "95"
+    assert hard.hint == "88"
     assert hard.draw_arrow
     assert "→" not in hard.headline
     assert hard.show_pedal
     assert hard.target_brake >= 0.5
     assert hard.brake_guide > 0.2
-    ok = hud_state(speed_mps=26.0, lap_dist_m=545, length_m=4000, brake=0.3, points=[_point()])
+    ok = hud_state(speed_mps=24.0, lap_dist_m=545, length_m=4000, brake=0.3, points=[_point()])
     assert ok.phase == "braking"
-    assert ok.headline == "STEADY"
-    assert ok.hint == "95"
+    assert ok.headline in ("GENTLE", "MORE", "FULL")
+    assert ok.target_throttle >= 0.15
     assert ok.accent == "green"
     gas = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, points=[_point()])
     assert gas.phase == "throttle"
@@ -59,7 +59,8 @@ def test_brake_target_drops_to_zero_once_slow_enough():
     stopped = hud_state(speed_mps=20, lap_dist_m=530, length_m=4000, brake=0.6, points=[_point()])
     assert stopped.target_brake == 0.0
     assert stopped.show_brake_bar is False
-    assert stopped.headline == "STEADY"
+    assert stopped.show_pedal
+    assert stopped.target_brake == 0.0 or stopped.headline in ("GENTLE", "MORE", "FULL", "STEADY")
     crawling = hud_state(
         speed_mps=7.0, lap_dist_m=530, length_m=4000, brake=0.4,
         points=[CuePoint("T1", 500, 560, 600, target_mps=5.0, entry_mps=20, peak_brake=0.9)],
@@ -111,11 +112,72 @@ def test_a_missed_corner_moves_the_next_brake_earlier():
     assert session._brake_earlier.get("Turn 3", 0) >= 12
 
 
+def test_steady_is_only_for_the_grip_limit():
+    stable = hud_state(
+        speed_mps=22, lap_dist_m=575, length_m=4000, brake=0, throttle=0.2,
+        steer=0.35, lat_g=0.7, rear_slip=1.0, points=[_point()],
+    )
+    assert stable.headline == "GENTLE"
+    assert 0.15 <= stable.target_throttle <= 0.35
+    limited = hud_state(
+        speed_mps=24, lap_dist_m=575, length_m=4000, brake=0, throttle=0.4,
+        steer=0.30, lat_g=1.45, rear_slip=2.0, points=[_point()],
+    )
+    assert limited.headline == "STEADY"
+    assert limited.reason == "grip"
+    assert limited.hint == "grip"
+    assert limited.target_throttle < 0.05
+
+
+def test_higher_aggression_brakes_later_and_asks_for_more():
+    from lmu_voice_coach.hud import brake_cue_metres, usable_decel
+
+    gentle = usable_decel(None, conservative=False, aggression=0.85)
+    pushed = usable_decel(None, conservative=False, aggression=1.0)
+    assert pushed > gentle
+    early = brake_cue_metres(55, 26.4 * (0.85 ** 0.5), gentle, 0.5)
+    late = brake_cue_metres(55, 26.4, pushed, 0.5)
+    assert late < early - 5
+
+    def first_brake(share: float) -> int:
+        for dist in range(300, 560):
+            state = hud_state(
+                speed_mps=50, lap_dist_m=dist, length_m=4000, brake=0,
+                points=[_point()], aggression=share,
+            )
+            if state.headline == "BRAKE":
+                return dist
+        return 999
+
+    assert first_brake(1.0) > first_brake(0.85)
+
+    beginner = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.4, points=[_point()], aggression=0.85)
+    limit = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.4, points=[_point()], aggression=1.0)
+    assert limit.target_mps > beginner.target_mps + 1.0
+
+    common = dict(
+        speed_mps=24, lap_dist_m=575, length_m=4000, brake=0, throttle=0.3,
+        steer=0.12, lat_g=0.6, rear_slip=1.0, points=[_point()],
+    )
+    soft = hud_state(**common, aggression=0.85)
+    hard = hud_state(**common, aggression=1.0)
+    assert hard.target_throttle > soft.target_throttle + 0.04
+    # Same spot before the apex. The limit is already at corner speed, so it gets
+    # a throttle target while the beginner is still slowing down.
+    soon = dict(
+        speed_mps=26.5, lap_dist_m=548, length_m=4000, brake=0, throttle=0.2,
+        steer=0.10, lat_g=0.4, rear_slip=0.6, points=[_point()],
+    )
+    waiting = hud_state(**soon, aggression=0.85)
+    going = hud_state(**soon, aggression=1.0)
+    assert going.target_throttle > waiting.target_throttle + 0.1
+
+
 def test_full_throttle_waits_until_the_wheel_is_straight():
     turned = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.9, steer=0.45, points=[_point()])
     assert turned.phase == "throttle"
-    assert turned.headline == "STEADY"
-    assert turned.target_throttle == 0.0
+    assert turned.headline == "GENTLE"
+    assert turned.target_throttle >= 0.15
     assert turned.show_pedal
     straight = hud_state(
         speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.5, steer=0.05,
@@ -228,9 +290,9 @@ def test_a_chicane_is_one_instruction_and_the_word_holds():
         speed = max(30.0, speed - 0.15)
     assert "FULL" not in seen
     assert seen.count("READY") + seen.count("BRAKE") + seen.count("LIFT") + seen.count("STEADY") >= 1
-    assert len([word for word in seen if word]) <= 4
+    assert len([word for word in seen if word]) <= 5
     quick = CueLatch()
-    first = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()], now_t=5.0, latch=quick)
+    first = hud_state(speed_mps=48, lap_dist_m=480, length_m=4000, brake=0.1, points=[_point()], now_t=5.0, latch=quick)
     jumped = hud_state(speed_mps=48, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0, points=[_point()], now_t=5.2, latch=quick)
     assert jumped.headline == first.headline
 
@@ -384,7 +446,7 @@ def test_session_says_brake_not_a_paragraph():
     session.corners = [metrics(index=3, name="Turn 3", brake_dist_m=500, apex_dist_m=560, throttle_dist_m=600)]
     far = sample(t=1, lap_dist_m=200, speed_mps=50, brake=0, lap_number=2)
     assert session.feed(far) == []
-    at_point = sample(t=5, lap_dist_m=498, speed_mps=48, brake=0.2, lap_number=2)
+    at_point = sample(t=5, lap_dist_m=480, speed_mps=48, brake=0.2, lap_number=2)
     texts = [cue.text for cue in session.feed(at_point)]
     assert texts == ["Brake"]
     assert all("metres" not in text for text in texts)

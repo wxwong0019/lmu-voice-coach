@@ -143,7 +143,7 @@ class CoachSession:
         """'Brake', the target speed, and 'throttle'. Long tips stay in chatty."""
         if sample.track_length_m <= 100:
             return []
-        from .hud import CueLatch, hud_state, refresh_cues, voice_events
+        from .hud import CLASS_G, CueLatch, car_class, hud_state, refresh_cues, voice_events
 
         points = refresh_cues(self, sample)
         from .hud import _active
@@ -158,6 +158,13 @@ class CoachSession:
         if not isinstance(latch, CueLatch):
             latch = CueLatch()
             self._cue_latch = latch
+        ref_throttle = None
+        ref_speed = None
+        ref = self.reference
+        if isinstance(ref, LapTrace):
+            index = ref.index_of(sample.lap_dist_m)
+            ref_throttle = float(ref.throttle[index])
+            ref_speed = float(ref.speed[index])
         state = hud_state(
             speed_mps=sample.speed_mps,
             lap_dist_m=sample.lap_dist_m,
@@ -174,6 +181,10 @@ class CoachSession:
             yaw_rate=sample.yaw_rate,
             rear_slip=sample.rear_slip,
             lat_g=sample.lat_g,
+            reference_throttle=ref_throttle,
+            reference_speed=ref_speed,
+            aggression=getattr(self.settings, "aggression", 0.85),
+            lat_limit_g=CLASS_G[car_class(sample.car)][1],
             throttle_delay_m=self._throttle_delay.get(chosen.name, 0.0) if points else 0.0,
             force_gentle=bool(points and chosen.name in self._throttle_gentle),
             now_t=sample.t,

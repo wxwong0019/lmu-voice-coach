@@ -315,13 +315,18 @@ class Engine:
         if not getattr(self.settings, "record_session", False) or sample is None:
             return
         hud = getattr(self.session, "_last_hud", None)
-        self.recorder.write_sample(sample, getattr(hud, "phase", ""), getattr(hud, "headline", ""))
+        self.recorder.write_sample(
+            sample,
+            getattr(hud, "phase", ""),
+            getattr(hud, "headline", ""),
+            aggression=getattr(self.settings, "aggression", 0.85),
+        )
 
     def mark_issue(self) -> None:
         with self._lock:
             sample = self._last_sample
             if getattr(self.settings, "record_session", False) and not self.recorder.active and sample is not None:
-                self.recorder.open(sample.track, sample.car)
+                self.recorder.open(sample.track, sample.car, aggression=getattr(self.settings, "aggression", 0.85))
             self.recorder.mark(sample, "issue")
             self.session._mark_until = time.monotonic() + 0.8
         where = "no sample yet" if sample is None else f"{sample.lap_dist_m:.0f} m"

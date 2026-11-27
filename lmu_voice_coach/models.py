@@ -97,6 +97,8 @@ class Settings:
     voice_beeps: bool = False
     reference_mode: str = "best"  # best or pro
     brake_lead_s: float = 0.5
+    # Share of estimated grip. 0.85 beginner, about 0.92 intermediate, 1.0 the limit.
+    aggression: float = 0.85
     # Track overlay. Off until the driver turns it on. A normal always-on-top
     # window: no game hook, no injected DLL.
     overlay_enabled: bool = False

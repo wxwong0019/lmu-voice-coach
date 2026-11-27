@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .engine import Engine
+from .hud import aggression_label, clamp_aggression
 from .log import open_folder
 from .maps import normalise
 from .models import display_speed
@@ -154,6 +155,21 @@ class CoachApp:
         )
         self.brake_lead.set(int(round(self.engine.settings.brake_lead_s * 10)))
         self.brake_lead.grid(row=4, column=1, columnspan=2, sticky="w")
+        tk.Label(opts, text="Aggression", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=5, column=0, sticky="w")
+        self.aggression = tk.Scale(
+            opts, from_=80, to=100, orient="horizontal", bg=BG, fg=TEXT, highlightthickness=0,
+            troughcolor=BAR_BG, command=lambda _v: self._apply_settings(), length=140, showvalue=False,
+        )
+        self.aggression.set(int(round(clamp_aggression(self.engine.settings.aggression) * 100)))
+        self.aggression.grid(row=5, column=1, sticky="w")
+        self.aggression_label = tk.Label(
+            opts, text=aggression_label(self.engine.settings.aggression), bg=BG, fg=TEXT, font=("Segoe UI", 9),
+        )
+        self.aggression_label.grid(row=5, column=2, columnspan=2, sticky="w")
+        tk.Label(
+            opts, text="Beginner 85%    Intermediate 92%    Limit 100%",
+            bg=BG, fg=MUTED, font=("Segoe UI", 8),
+        ).grid(row=6, column=0, columnspan=4, sticky="w")
 
         voice_row = tk.Frame(outer, bg=BG)
         voice_row.pack(fill="x", pady=(2, 2))
@@ -263,6 +279,8 @@ class CoachApp:
         settings.rate = int(self.rate.get())
         settings.volume = int(self.volume.get()) / 100.0
         settings.brake_lead_s = max(0.2, min(1.2, int(self.brake_lead.get()) / 10.0))
+        settings.aggression = clamp_aggression(int(self.aggression.get()) / 100.0)
+        self.aggression_label.configure(text=aggression_label(settings.aggression))
         settings.voice_calls = bool(self.voice_calls.get())
         settings.voice_beeps = bool(self.voice_beeps.get())
         settings.overlay_enabled = bool(self.overlay_on.get())

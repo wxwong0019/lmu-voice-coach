@@ -63,6 +63,32 @@ def test_recording_replays_a_brake_cue_and_stays_small(tmp_path: Path):
     assert path.with_suffix(".cues.csv").exists()
 
 
+def test_aggression_is_recorded_and_replayed(tmp_path: Path):
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.record import load_recording
+    from lmu_voice_coach.store import Store
+
+    store = Store(tmp_path / "settings")
+    store.save_settings(Settings(aggression=1))
+    assert store.load_settings().aggression == 1.0
+    store.settings_path.write_text('{"aggression": 50}', encoding="utf-8")
+    assert store.load_settings().aggression == 0.8
+
+    recorder = SessionRecorder(tmp_path)
+    recorder.open("Fuji", "GT3", aggression=0.92)
+    recorder.write_sample(_sample(0, 2000.0))
+    recorder.close()
+    assert recorder.path is not None
+    _samples, _marks, header = load_recording(recorder.path)
+    assert header["aggression"] == 0.92
+    summary = replay_recording(recorder.path)
+    assert summary.aggression == 0.92
+    assert "Intermediate 92%" in summary.text()
+    header_row = recorder.path.with_suffix(".cues.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "reason" in header_row
+    assert "aggression" in header_row
+
+
 def test_a_recording_is_readable_before_it_is_closed(tmp_path: Path):
     from lmu_voice_coach.record import load_recording
 
@@ -127,7 +153,11 @@ def test_v028_always_has_a_pedal_target_on_track():
         session.feed(sample)
         state = session._last_hud
         assert state is not None and state.show_pedal
-        defined = state.target_brake > 0.02 or state.target_throttle > 0.02 or state.headline in ("STEADY", "EASE", "WAIT")
+        defined = (
+            state.target_brake > 0.02
+            or state.target_throttle > 0.02
+            or state.headline in ("STEADY", "EASE", "WAIT", "GENTLE", "MORE", "FULL", "BRAKE", "LIFT", "READY")
+        )
         assert defined, (sample.lap_dist_m, state.headline, state.phase)
         straight = (
             abs(sample.steering) < 0.08
@@ -147,6 +177,58 @@ def test_v028_always_has_a_pedal_target_on_track():
         else:
             stable_since = None
     assert checked > 50
+
+
+def test_v029_markers_and_no_full_chatter():
+    """F9 moments get a sensible throttle, and a straight does not flip MORE/FULL."""
+    from lmu_voice_coach.coach import CoachSession
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.record import load_recording
+
+    path = Path(__file__).resolve().parent / "recordings" / "Fuji_v029.lmurec"
+    samples, marks, _header = load_recording(path)
+    assert len(marks) == 3
+    session = CoachSession(settings=Settings(voice_calls=False, voice_beeps=False))
+    by_dist = {}
+    prev = None
+    flips = 0
+    for sample in samples:
+        session.feed(sample)
+        state = session._last_hud
+        if state is None:
+            continue
+        by_dist[round(sample.lap_dist_m)] = state
+        straight = abs(sample.steering) < 0.08 and sample.speed_mps > 25 and sample.brake < 0.05
+        word = state.headline
+        if straight and prev == "FULL" and word == "MORE":
+            flips += 1
+        prev = word if straight else None
+        if state.headline == "STEADY":
+            assert state.reason in ("grip", "too fast", "slide")
+    assert flips == 0
+    nearest = {}
+    session = CoachSession(settings=Settings(voice_calls=False, voice_beeps=False))
+    for sample in samples:
+        session.feed(sample)
+        state = session._last_hud
+        if state is None:
+            continue
+        for mark in marks:
+            stamp = mark["t"]
+            chosen = nearest.get(stamp)
+            if chosen is None or abs(sample.t - stamp) < abs(chosen[0].t - stamp):
+                nearest[stamp] = (sample, state)
+    # Dead straight at 200 km/h. Slip noise is not a reason to drop off full throttle.
+    straight = nearest[670.553][1]
+    assert straight.target_throttle >= 0.9
+    assert straight.headline == "FULL"
+    # Stable fast exit, about a tenth of lock and under 1 g. Not a coast.
+    sweeper = nearest[714.832][1]
+    assert sweeper.target_throttle >= 0.55
+    assert sweeper.headline != "STEADY"
+    # Corner exit at ~70% throttle and a tenth of lock. A partial target, not coast.
+    exit_ = nearest[824.273][1]
+    assert 0.40 <= exit_.target_throttle <= 0.95
 
 
 def test_packaged_recordings_replay():

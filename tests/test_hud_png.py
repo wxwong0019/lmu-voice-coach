@@ -39,7 +39,7 @@ def _state(name: str):
         return _pedal(state, live_brake=0.55, target_brake=0.50, ahead_throttle=0.30, ahead_brake=0.0, pedal_match="good", headline="BRAKE", hint="95")
     if name == "coast":
         state = hud_state(speed_mps=32, lap_dist_m=548, brake=0.2, throttle=0.0, **common)
-        return _pedal(state, live_brake=0.18, target_brake=0.0, ahead_throttle=0.30, ahead_brake=0.0, pedal_match="good", headline="STEADY", hint="95")
+        return _pedal(state, live_brake=0.18, target_brake=0.0, ahead_throttle=0.0, pedal_match="good", headline="STEADY", hint="too fast", reason="too fast")
     if name == "amber":
         state = hud_state(speed_mps=30, lap_dist_m=590, brake=0, throttle=0.85, steer=0.16, previous_steer=0.4, **common)
         return _pedal(state, live_throttle=0.85, target_throttle=0.30, pedal_match="amber", headline="GENTLE", hint="30")
@@ -50,7 +50,13 @@ def _state(name: str):
     if name == "straight":
         return hud_state(speed_mps=50, lap_dist_m=100, brake=0, throttle=1.0, steer=0.02, **common)
     if name == "steady":
-        return hud_state(speed_mps=14, lap_dist_m=545, brake=0, throttle=0.0, steer=0.40, **common)
+        state = hud_state(
+            speed_mps=24, lap_dist_m=575, brake=0, throttle=0.4, steer=0.30,
+            lat_g=1.45, rear_slip=2.0, **common,
+        )
+        assert state.headline == "STEADY"
+        assert state.reason == "grip"
+        return state
     return hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
 
 

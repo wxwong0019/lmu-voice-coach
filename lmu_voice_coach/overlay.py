@@ -327,7 +327,7 @@ def _lead_extra(session, points, dist: float, length: float) -> float:
 
 def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
     """Read the session once. Call this from the paint step, not from feed()."""
-    from .hud import hud_state, learned_max_decel, refresh_cues
+    from .hud import CLASS_G, car_class, hud_state, learned_max_decel, refresh_cues
 
     last_tip = session.last_tip or ""
     age = None
@@ -341,12 +341,15 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
     learning = sample is not None and not session.corners and not points
     reference_brake = None
     reference_speed = None
+    reference_throttle = None
     max_decel = None
     ref = getattr(session, "reference", None)
     if sample is not None and ref is not None and getattr(ref, "brake", None) and getattr(ref, "speed", None):
         index = ref.index_of(sample.lap_dist_m)
         reference_brake = float(ref.brake[index])
         reference_speed = float(ref.speed[index])
+        if getattr(ref, "throttle", None):
+            reference_throttle = float(ref.throttle[index])
         max_decel = learned_max_decel(ref.speed, ref.brake, ref.bin_m)
     state = hud_state(
         speed_mps=speed,
@@ -358,8 +361,11 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         learning=learning or not points,
         reference_brake=reference_brake,
         reference_speed=reference_speed,
+        reference_throttle=reference_throttle,
         max_decel=max_decel,
         lead_s=getattr(settings, "brake_lead_s", 0.5),
+        aggression=getattr(settings, "aggression", 0.85),
+        lat_limit_g=CLASS_G[car_class("" if sample is None else sample.car)][1],
         extra_m=_lead_extra(session, points, dist, length),
         throttle=0.0 if sample is None else sample.throttle,
         steer=0.0 if sample is None else sample.steering,
