@@ -17,6 +17,10 @@ BRAKE_FLASH_M = 12.0
 # Amber warning is a short beat before the brake point, not a long approach.
 READY_S = 1.8
 READY_MAX_S = 3.0
+HOLD_S = 0.7
+COMPLEX_M = 120.0
+SLIP_ON_S = 0.30
+SLIP_OFF_S = 0.45
 DEFAULT_LEAD_S = 0.5
 BEGINNER_DECEL = 0.85
 # Below this the car is crawling; never keep a brake target.
@@ -53,12 +57,26 @@ class CueLatch:
     speed_t: float = -1e9
     speed: float = 0.0
     applied_t: float | None = None
+    shown_word: str = ""
+    shown_phase: str = ""
+    shown_hint: str = ""
+    shown_accent: str = "neutral"
+    shown_t: float = -1e9
+    slip_since: float | None = None
+    slip_clear_t: float | None = None
+    ease_on: bool = False
+    frame_t: float | None = None
+    cached: object = None
 
     def reset(self) -> None:
         self.corner = ""
         self.ready_t = None
         self.brake_latched = False
         self.suppressed = ""
+        self.shown_word = ""
+        self.shown_t = -1e9
+        self.ease_on = False
+        self.slip_since = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +333,8 @@ def _settle_ready(
         latch.ready_t = None
         latch.brake_latched = False
         latch.corner = ""
+        latch.shown_word = ""
+        latch.shown_t = -1e9
         return "cruise"
     if passed and latch.suppressed == corner:
         latch.suppressed = ""
@@ -322,7 +342,11 @@ def _settle_ready(
         latch.ready_t = None
         latch.brake_latched = False
     if latch.suppressed == corner and not passed:
-        return "cruise" if zone in ("ready", "brake") else zone
+        if zone in ("ready", "brake"):
+            latch.shown_word = ""
+            latch.shown_t = -1e9
+            return "cruise"
+        return zone
     if latch.corner != corner:
         latch.corner = corner
         latch.ready_t = None
@@ -380,7 +404,8 @@ def hud_state(
     caller; a fast turn with nothing mapped still gets a live brake point.
     """
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
-    points = _cover_unmapped(
+    points = collapse_complex(
+        _cover_unmapped(
         points,
         speed_mps=speed_mps,
         lap_dist_m=lap_dist_m,
@@ -388,10 +413,14 @@ def hud_state(
         steer=steer,
         previous_steer=previous_steer,
         yaw_rate=yaw_rate,
-        lat_g=lat_g,
+            lat_g=lat_g,
+        ),
+        length_m,
     )
+    if latch is not None and now_t is not None and latch.frame_t == now_t and latch.cached is not None:
+        return latch.cached  # type: ignore[return-value]
     if not points or length_m <= 100:
-        return HudState(
+        return _present(HudState(
             phase="learning",
             speed_mps=speed_mps,
             speed_text=speed_text,
@@ -404,10 +433,15 @@ def hud_state(
             accent="neutral",
             target_mps=0.0,
             corner_name="",
-        )
+        ), latch, now_t)
     point, to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
     target_text = str(display_speed(point.target_mps, unit))
-    next_line = f"next: {point.name} in {max(0, int(to_apex))} m, brake at {max(0, int(to_brake))} m"
+    follower = _next_after(points, point, length_m)
+    preview = ""
+    if follower is not None and follower.name != point.name:
+        gap = _ahead(follower.apex_m, point.apex_m, length_m)
+        if 0 < gap < 220:
+            preview = "next " + str(display_speed(follower.target_mps, unit))
     decel = usable_decel(max_decel, conservative=reference_brake is None and reference_speed is None)
     already_slow = speed_mps <= point.target_mps + SPEED_MARGIN_MPS or speed_mps < SLOW_MPS
     cue_m = 0.0 if already_slow else brake_cue_metres(speed_mps, point.target_mps, decel, lead_s, extra_m)
@@ -473,44 +507,38 @@ def hud_state(
     )
     seconds = max(0.0, to_cue) / max(speed_mps, 1.0)
     if zone == "cruise":
-        return HudState(
-            "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
+        return _present(HudState(
+            "cruise", speed_mps, speed_text, "", "", "",
             0.0, "", accent="neutral", target_mps=point.target_mps, corner_name=point.name,
             seconds_to_cue=seconds, **pedal,
-        )
+        ), latch, now_t)
     if zone == "ready":
         fill = 1.0 - _clamp01(to_cue / lookout)
-        return HudState(
-            "ready", speed_mps, speed_text, "GET READY", f"{max(0, int(to_cue))} m",
-            next_line, fill, f"{max(0, int(to_cue))} m", pedal["brake_guide"], "amber", point.target_mps, point.name,
+        return _present(HudState(
+            "ready", speed_mps, speed_text, "READY", target_text,
+            preview, fill, target_text, pedal["brake_guide"], "amber", point.target_mps, point.name,
             seconds_to_cue=seconds,
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
-        )
+        ), latch, now_t)
     if zone == "brake":
-        return HudState(
-            "brake", speed_mps, speed_text, "BRAKE", target_text,
-            "", 1.0, "BRAKE", pedal["brake_guide"], "red", point.target_mps, point.name,
+        word = _slow_word(speed_mps, point.target_mps, target_pedal)
+        return _present(HudState(
+            "brake", speed_mps, speed_text, word, target_text,
+            preview, 1.0, target_text, pedal["brake_guide"], _word_color(word), point.target_mps, point.name,
             draw_arrow=True, seconds_to_cue=0.0,
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
-        )
+        ), latch, now_t)
     if to_apex > 0:
         span = max(1.0, point.entry_mps - point.target_mps)
         remain = speed_mps - point.target_mps
         fill = _clamp01(remain / span)
-        if target_pedal <= 0.02:
-            hint, headline = "OK - turn in", target_text
-        elif speed_mps > point.target_mps + 1.5:
-            hint, headline = "brake harder", target_text
-        elif brake > 0.25 and speed_mps < point.target_mps - 2.0:
-            hint, headline = "release", target_text
-        else:
-            hint, headline = "OK - turn in", target_text
-        return HudState(
-            "braking", speed_mps, speed_text, headline, hint, "",
-            fill, hint, pedal["brake_guide"], "green" if hint == "OK - turn in" else "red" if hint == "brake harder" else "amber", point.target_mps, point.name,
+        word = _slow_word(speed_mps, point.target_mps, target_pedal)
+        return _present(HudState(
+            "braking", speed_mps, speed_text, word, target_text, preview,
+            fill, target_text, pedal["brake_guide"], _word_color(word), point.target_mps, point.name,
             draw_arrow=True,
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
-        )
+        ), latch, now_t)
     if to_throttle > -25.0:
         style, target_thr, colour = throttle_advice(
             steer=steer,
@@ -524,28 +552,181 @@ def hud_state(
             delay_m=throttle_delay_m,
             force_gentle=force_gentle,
         )
+        severe = rear_slip > 6.0 or abs(yaw_rate) > 0.8
+        if style == "ease" and not severe and not _slip_held(latch, now_t, True):
+            style, target_thr, colour = "gentle", min(target_thr, 0.35), "green"
+        elif style == "ease":
+            _slip_held(latch, now_t, True)
+        else:
+            _slip_held(latch, now_t, False)
+            if rear_slip > 4.0 and style == "full":
+                style, target_thr = "gentle", min(target_thr, 0.35)
         live_thr = _clamp01(throttle)
         show_thr = style != "wait"
         thr_match = "red" if style == "ease" and colour == "red" else "amber" if style in ("ease", "wait") else brake_match(live_thr, target_thr)
         thr = dict(live_throttle=live_thr, target_throttle=target_thr if show_thr else 0.0, show_throttle_bar=show_thr, throttle_match=thr_match)
         if style == "ease":
-            return HudState(
-                "ease", speed_mps, speed_text, "EASE OFF", "rear sliding", "",
+            return _present(HudState(
+                "ease", speed_mps, speed_text, "EASE", "", "",
                 0.0, "", 0.0, colour, point.target_mps, point.name, **thr,
-            )
+            ), latch, now_t)
         if style == "wait":
-            return HudState(
-                "hold", speed_mps, speed_text, "WAIT", "too fast", "",
+            return _present(HudState(
+                "hold", speed_mps, speed_text, "WAIT", "", "",
                 0.0, "", 0.0, "amber", point.target_mps, point.name, **thr,
-            )
-        return HudState(
-            "throttle", speed_mps, speed_text, "THROTTLE", style, "",
-            1.0, style, 0.0, "green", point.target_mps, point.name, **thr,
-        )
-    return HudState(
-        "cruise", speed_mps, speed_text, speed_text, "speed", next_line,
+            ), latch, now_t)
+        word = {"full": "FULL", "more": "MORE"}.get(style, "GENTLE")
+        return _present(HudState(
+            "throttle", speed_mps, speed_text, word, str(int(round(target_thr * 100))), "",
+            1.0, word, 0.0, "green", point.target_mps, point.name, **thr,
+        ), latch, now_t)
+    return _present(HudState(
+        "cruise", speed_mps, speed_text, "", "", "",
         0.0, "", 0.0, "neutral", point.target_mps, point.name,
-    )
+    ), latch, now_t)
+
+
+def _slow_word(speed_mps: float, target_mps: float, pedal: float) -> str:
+    """One word for a stop. A small gap is a lift, not a full brake cue."""
+    if speed_mps <= target_mps + 2.0:
+        return "STEADY"
+    if speed_mps - target_mps < 8.0:
+        return "LIFT"
+    return "BRAKE"
+
+
+def _word_color(word: str) -> str:
+    if word == "BRAKE":
+        return "red"
+    if word in ("LIFT", "READY", "WAIT"):
+        return "amber"
+    if word == "EASE":
+        return "amber"
+    return "green"
+
+
+def _can_cut(previous: str, word: str) -> bool:
+    """READY may become BRAKE at once. A debounced EASE may interrupt. Nothing else cuts a hold."""
+    if not previous:
+        return True
+    if previous == "READY" and word in ("BRAKE", "LIFT"):
+        return True
+    if previous == "FULL" and word in ("GENTLE", "EASE", "LIFT", "BRAKE"):
+        return True
+    return word == "EASE"
+
+
+def _present(state: HudState, latch: CueLatch | None, now_t: float | None) -> HudState:
+    """Keep one instruction on the card for at least HOLD_S. The speed readout still moves."""
+    if latch is None or now_t is None:
+        return state
+    if latch.frame_t == now_t and isinstance(latch.cached, HudState):
+        return latch.cached
+    word = state.headline
+    age = now_t - latch.shown_t
+    if latch.shown_word and word != latch.shown_word and age < HOLD_S and not _can_cut(latch.shown_word, word):
+        state = HudState(
+            latch.shown_phase or state.phase,
+            state.speed_mps,
+            state.speed_text,
+            latch.shown_word,
+            latch.shown_hint,
+            state.next_line if latch.shown_word else "",
+            state.bar_fill,
+            latch.shown_hint,
+            state.brake_guide,
+            latch.shown_accent,
+            state.target_mps,
+            state.corner_name,
+            live_brake=state.live_brake,
+            target_brake=state.target_brake,
+            brake_match=state.brake_match,
+            show_brake_bar=state.show_brake_bar,
+            draw_arrow=state.draw_arrow,
+            seconds_to_cue=state.seconds_to_cue,
+            live_throttle=state.live_throttle,
+            target_throttle=state.target_throttle,
+            show_throttle_bar=state.show_throttle_bar,
+            throttle_match=state.throttle_match,
+        )
+        word = state.headline
+    if word != latch.shown_word:
+        latch.shown_word = word
+        latch.shown_phase = state.phase
+        latch.shown_hint = state.hint
+        latch.shown_accent = state.accent
+        latch.shown_t = now_t
+    latch.frame_t = now_t
+    latch.cached = state
+    return state
+
+
+def _slip_held(latch: CueLatch | None, now_t: float | None, hot: bool) -> bool:
+    """EASE waits until the slide has lasted a few tenths, then stays up briefly."""
+    if latch is None or now_t is None:
+        return hot
+    if latch.frame_t == now_t and latch.cached is not None:
+        return latch.ease_on
+    if hot:
+        latch.slip_clear_t = None
+        if latch.slip_since is None:
+            latch.slip_since = now_t
+        if now_t - latch.slip_since >= SLIP_ON_S:
+            latch.ease_on = True
+    else:
+        latch.slip_since = None
+        if latch.ease_on:
+            if latch.slip_clear_t is None:
+                latch.slip_clear_t = now_t
+            elif now_t - latch.slip_clear_t >= SLIP_OFF_S:
+                latch.ease_on = False
+                latch.slip_clear_t = None
+    return latch.ease_on
+
+
+def collapse_complex(points: list[CuePoint], length: float) -> list[CuePoint]:
+    """Turn a chicane or esses into one corner so the card does not cycle between them."""
+    if length <= 100 or len(points) < 2:
+        return points
+    ordered = sorted(points, key=lambda point: point.apex_m % length)
+    groups: list[list[CuePoint]] = [[ordered[0]]]
+    for point in ordered[1:]:
+        gap = _ahead(point.apex_m, groups[-1][-1].apex_m, length)
+        if 0 < gap <= COMPLEX_M:
+            groups[-1].append(point)
+        else:
+            groups.append([point])
+    if len(groups) > 1:
+        wrap = _ahead(groups[0][0].apex_m, groups[-1][-1].apex_m, length)
+        if 0 < wrap <= COMPLEX_M:
+            groups[0] = groups[-1] + groups[0]
+            groups.pop()
+    merged: list[CuePoint] = []
+    for index, group in enumerate(groups, start=1):
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        slow = min(group, key=lambda point: point.target_mps)
+        first_apex = group[0].apex_m
+
+        def _before(point: CuePoint) -> float:
+            gap = _ahead(first_apex, point.brake_m, length)
+            return gap if gap >= 0 else -1.0
+
+        lead = max(group, key=_before)
+        last = group[-1]
+        merged.append(
+            CuePoint(
+                name=f"CX{index}",
+                brake_m=lead.brake_m,
+                apex_m=last.apex_m % length,
+                throttle_m=last.throttle_m % length,
+                target_mps=slow.target_mps,
+                entry_mps=max(point.entry_mps for point in group),
+                peak_brake=min(0.85, max(point.peak_brake for point in group)),
+            )
+        )
+    return merged
 
 
 def _active(points: list[CuePoint], dist: float, length: float):
@@ -919,7 +1100,8 @@ def voice_events(
         elif state.phase == "ease" and f"{state.corner_name}:ease" not in spoken:
             spoken.add(f"{state.corner_name}:ease")
             events.append(("ease off", "call"))
-        elif state.phase == "throttle" and state.hint != "wait" and f"{state.corner_name}:throttle" not in spoken:
+        elif state.phase == "throttle" and state.headline != "WAIT" and f"{state.corner_name}:throttle" not in spoken:
             spoken.add(f"{state.corner_name}:throttle")
-            events.append(("throttle" if state.hint == "full" else state.hint, "call"))
+            say = "throttle" if state.headline in ("FULL", "THROTTLE") else state.headline.lower()
+            events.append((say or "throttle", "call"))
     return events, mark

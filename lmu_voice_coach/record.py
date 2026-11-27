@@ -115,6 +115,10 @@ class SessionRecorder:
         dist = 0.0 if sample is None else sample.lap_dist_m
         stamp = 0.0 if sample is None else sample.t
         self._write({"kind": "mark", "t": round(stamp, 3), "dist": round(dist, 2), "note": note})
+        if self._gz is not None:
+            self._gz.flush()
+        if self._file is not None:
+            self._file.flush()
 
     def _write(self, row: dict) -> None:
         assert self._gz is not None
@@ -123,25 +127,44 @@ class SessionRecorder:
         self._bytes += len(line)
 
 
+def _recording_text(path: Path) -> str:
+    """Gzip JSONL. A recording that was still open has no gzip trailer; keep the frames that are there."""
+    import zlib
+
+    raw = Path(path).read_bytes()
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        body = decoder.decompress(raw)
+        try:
+            body += decoder.flush()
+        except zlib.error:
+            pass
+    except zlib.error:
+        body = decoder.unconsumed_tail
+    return body.decode("utf-8", "replace")
+
+
 def load_recording(path: Path) -> tuple[list[Sample], list[dict], dict]:
     header: dict = {}
     samples: list[Sample] = []
     marks: list[dict] = []
-    with gzip.open(path, "rt", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
+    for line in _recording_text(path).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
             row = json.loads(line)
-            kind = row.get("kind")
-            if kind == "header":
-                header = row
-            elif kind == "sample":
-                samples.append(_sample_from_row(row))
-            elif kind == "cues":
-                header["cues"] = row.get("rows") or []
-            elif kind == "mark":
-                marks.append(row)
+        except json.JSONDecodeError:
+            continue
+        kind = row.get("kind")
+        if kind == "header":
+            header = row
+        elif kind == "sample":
+            samples.append(_sample_from_row(row))
+        elif kind == "cues":
+            header["cues"] = row.get("rows") or []
+        elif kind == "mark":
+            marks.append(row)
     return samples, marks, header
 
 
@@ -250,7 +273,7 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
         if brake_t is not None and sample.brake >= 0.2:
             summary.brake_leads_s.append(sample.t - brake_t)
             brake_t = None
-        if state.phase == "throttle" and sample.rear_slip > 4.0:
+        if state.phase == "throttle" and state.headline == "FULL" and sample.rear_slip > 4.0:
             summary.throttle_during_slide += 1
         cue_text = spoken[-1].text if spoken else ""
         if cue_text:

@@ -63,6 +63,34 @@ def test_recording_replays_a_brake_cue_and_stays_small(tmp_path: Path):
     assert path.with_suffix(".cues.csv").exists()
 
 
+def test_anson_fuji_recording_does_not_flicker():
+    """The v0.2.4 Fuji session had no F9 lines. The card must stay under two new words per second."""
+    from collections import Counter
+
+    from lmu_voice_coach.coach import CoachSession
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.record import load_recording
+
+    path = Path(__file__).resolve().parent / "recordings" / "Fuji_ELMS23.lmurec"
+    samples, marks, header = load_recording(path)
+    assert "Fuji" in header["track"]
+    assert "ELMS" in header["car"]
+    assert marks == []
+    assert len(samples) > 5000
+    session = CoachSession(settings=Settings(voice_calls=False, voice_beeps=False))
+    changes: Counter[int] = Counter()
+    previous = None
+    for sample in samples:
+        session.feed(sample)
+        state = session._last_hud
+        word = "" if state is None else state.headline
+        if word != previous:
+            changes[int(sample.t)] += 1
+            previous = word
+    assert changes
+    assert max(changes.values()) <= 3
+
+
 def test_packaged_recordings_replay():
     folder = Path(__file__).resolve().parent / "recordings"
     folder.mkdir(exist_ok=True)

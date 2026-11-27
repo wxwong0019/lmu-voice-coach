@@ -26,37 +26,39 @@ def test_phases_count_down_then_brake_then_throttle():
     assert _state(900) == "cruise"
     approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[_point()])
     assert approach.phase == "ready"
-    assert approach.headline == "GET READY"
+    assert approach.headline == "READY"
     assert approach.accent == "amber"
     assert approach.seconds_to_cue < 2.0
     assert approach.bar_fill > 0.15
-    assert "brake at" in approach.next_line
+    assert approach.next_line == "" or approach.next_line.startswith("next ")
     flash = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()])
     assert flash.phase == "brake"
     assert flash.headline == "BRAKE"
     assert flash.accent == "red"
     hard = hud_state(speed_mps=40, lap_dist_m=530, length_m=4000, brake=0.7, points=[_point()])
     assert hard.phase == "braking"
-    assert hard.hint == "brake harder"
+    assert hard.headline == "BRAKE"
+    assert hard.hint == "95"
     assert hard.draw_arrow
     assert "→" not in hard.headline
     assert hard.show_brake_bar
     assert hard.brake_guide > 0.2
     ok = hud_state(speed_mps=26.0, lap_dist_m=545, length_m=4000, brake=0.3, points=[_point()])
     assert ok.phase == "braking"
-    assert ok.hint == "OK - turn in"
+    assert ok.headline == "STEADY"
+    assert ok.hint == "95"
     assert ok.accent == "green"
     gas = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, points=[_point()])
     assert gas.phase == "throttle"
-    assert gas.headline == "THROTTLE"
-    assert gas.hint in ("gentle", "full")
+    assert gas.headline == "FULL"
+    assert gas.hint == "100"
 
 
 def test_brake_target_drops_to_zero_once_slow_enough():
     stopped = hud_state(speed_mps=20, lap_dist_m=530, length_m=4000, brake=0.6, points=[_point()])
     assert stopped.target_brake == 0.0
     assert stopped.show_brake_bar is False
-    assert stopped.hint == "OK - turn in"
+    assert stopped.headline == "STEADY"
     crawling = hud_state(
         speed_mps=7.0, lap_dist_m=530, length_m=4000, brake=0.4,
         points=[CuePoint("T1", 500, 560, 600, target_mps=5.0, entry_mps=20, peak_brake=0.9)],
@@ -112,21 +114,21 @@ def test_a_missed_corner_moves_the_next_brake_earlier():
 def test_full_throttle_waits_until_the_wheel_is_straight():
     turned = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.9, steer=0.45, points=[_point()])
     assert turned.phase == "throttle"
-    assert turned.hint == "gentle"
+    assert turned.headline == "GENTLE"
     assert 0.20 <= turned.target_throttle <= 0.40
     assert turned.show_throttle_bar
     straight = hud_state(
         speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.5, steer=0.05,
         previous_steer=0.4, points=[_point()],
     )
-    assert straight.hint == "full"
+    assert straight.headline == "FULL"
     assert straight.target_throttle == 1.0
     sliding = hud_state(
         speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, throttle=0.8, steer=0.2,
         rear_slip=7.0, yaw_rate=1.1, points=[_point()],
     )
     assert sliding.phase == "ease"
-    assert sliding.headline == "EASE OFF"
+    assert sliding.headline == "EASE"
     assert sliding.accent in ("amber", "red")
     assert sliding.target_throttle < 0.2
     early = hud_state(
@@ -158,7 +160,7 @@ def test_get_ready_becomes_brake_at_the_brake_point_and_clears_after_a_crash():
         state = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0, points=[_point()])
         if state.phase == "ready":
             ready_at.append(dist)
-            assert state.headline == "GET READY"
+            assert state.headline == "READY"
             assert state.seconds_to_cue <= 2.05
         elif state.phase == "brake" and brake_at is None:
             brake_at = dist
@@ -168,7 +170,7 @@ def test_get_ready_becomes_brake_at_the_brake_point_and_clears_after_a_crash():
     for dist in range(brake_at, 560):
         later = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0.2, points=[_point()])
         assert later.phase != "ready"
-        assert later.headline != "GET READY"
+        assert later.headline != "READY"
 
     latch = CueLatch()
     armed = hud_state(
@@ -193,13 +195,44 @@ def test_get_ready_becomes_brake_at_the_brake_point_and_clears_after_a_crash():
         now_t=2.4, latch=latch, off_track=True, rear_slip=8.0, yaw_rate=1.4,
     )
     assert crashed.phase == "cruise"
-    assert crashed.headline != "GET READY"
+    assert crashed.headline != "READY"
     stale = hud_state(
         speed_mps=40, lap_dist_m=float(ready_at[0] + 8), length_m=4000, brake=0, points=[_point()],
         now_t=2.8, latch=latch,
     )
-    assert stale.headline != "GET READY"
+    assert stale.headline != "READY"
     assert stale.phase != "ready"
+
+
+def test_a_chicane_is_one_instruction_and_the_word_holds():
+    from lmu_voice_coach.hud import CueLatch
+
+    esses = [
+        CuePoint("A", 400, 450, 480, 32, 50, 0.6),
+        CuePoint("B", 500, 540, 590, 30, 40, 0.55),
+    ]
+    latch = CueLatch()
+    seen: list[str] = []
+    dist = 380.0
+    clock = 0.0
+    speed = 46.0
+    while dist < 600:
+        state = hud_state(
+            speed_mps=speed, lap_dist_m=dist, length_m=4000, brake=0.2, throttle=0.1,
+            steer=0.25, points=esses, now_t=clock, latch=latch,
+        )
+        if not seen or seen[-1] != state.headline:
+            seen.append(state.headline)
+        clock += 0.05
+        dist += speed * 0.05
+        speed = max(30.0, speed - 0.15)
+    assert "FULL" not in seen
+    assert seen.count("READY") + seen.count("BRAKE") + seen.count("LIFT") + seen.count("STEADY") >= 1
+    assert len([word for word in seen if word]) <= 4
+    quick = CueLatch()
+    first = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()], now_t=5.0, latch=quick)
+    jumped = hud_state(speed_mps=48, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0, points=[_point()], now_t=5.2, latch=quick)
+    assert jumped.headline == first.headline
 
 
 def test_learning_lap_still_shows_speed():
@@ -216,7 +249,7 @@ def test_no_reference_still_shows_brake():
         steer=0.42, previous_steer=0.1, points=[], learning=True,
     )
     assert state.phase in ("ready", "brake")
-    assert state.headline in ("GET READY", "BRAKE")
+    assert state.headline in ("READY", "BRAKE", "LIFT")
     assert state.phase != "learning"
     session = CoachSession(settings=Settings(voice_calls=True, voice_beeps=False))
     heard = session.feed(sample(t=3, lap_dist_m=800, speed_mps=45, throttle=0.2, steering=0.42, lap_number=1))
@@ -278,7 +311,7 @@ def test_learned_corners_and_best_lap_survive_a_restart(tmp_path):
         Settings(),
     )
     assert overlay.phase in ("ready", "brake")
-    assert overlay.headline in ("GET READY", "BRAKE")
+    assert overlay.headline in ("READY", "BRAKE", "LIFT")
 
     trace = blank_trace()
     fill(trace, 400, 560, brake=0.85)
