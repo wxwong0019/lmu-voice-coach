@@ -14,10 +14,6 @@ from .trace import signed_delta_m
 
 APPROACH_M = 250.0
 BRAKE_FLASH_M = 12.0
-# Amber warning is a short beat before the brake point, not a long approach.
-READY_S = 1.8
-READY_MAX_S = 3.0
-HOLD_S = 0.7
 COMPLEX_M = 120.0
 SLIP_ON_S = 0.30
 SLIP_OFF_S = 0.45
@@ -224,19 +220,6 @@ def speed_over_radius(speed_mps: float, yaw_rate: float, aggression: float = AGG
     return speed_mps > limit + 3.0
 
 
-def _radius_confirmed(latch: CueLatch | None, now_t: float | None, hot: bool) -> bool:
-    """A live brake from yaw has to last a tenth. One noisy sample must not stick."""
-    if not hot:
-        if latch is not None:
-            latch.over_since = None
-        return False
-    if latch is None or now_t is None:
-        return True
-    if latch.over_since is None:
-        latch.over_since = now_t
-    return now_t - latch.over_since >= 0.12
-
-
 def usable_decel(max_decel: float | None, *, conservative: bool, aggression: float | None = None) -> float:
     """Braking grip the cue is allowed to use. Higher aggression brakes later."""
     capable = max_decel if max_decel and max_decel > 6.0 else CLASS_G["gt3"][0] * 9.81
@@ -344,140 +327,6 @@ def oversteer(
     return abs(lat_g) > 1.5 and rear_slip > 2.5
 
 
-def throttle_advice(
-    *,
-    steer: float,
-    previous_steer: float | None,
-    yaw_rate: float,
-    speed_mps: float,
-    rear_slip: float,
-    lat_g: float,
-    reference_speed: float | None,
-    to_throttle: float,
-    delay_m: float,
-    force_gentle: bool,
-    aggression: float = AGGRESSION_DEFAULT,
-) -> tuple[str, float, str]:
-    """Stage, target pedal, colour. Full only when the wheel is nearly straight and unwinding."""
-    if oversteer(steer, yaw_rate, speed_mps, rear_slip, lat_g, aggression):
-        hot = rear_slip > ease_slip(aggression) * 1.5 or abs(yaw_rate) > 0.8
-        return "ease", 0.0, "red" if hot else "amber"
-    if reference_speed is not None and speed_mps > reference_speed + 2.0:
-        return "wait", 0.0, "amber"
-    if delay_m > 0 and to_throttle > -delay_m:
-        return "gentle", 0.30, "green"
-    lock = abs(steer)
-    unwinding = previous_steer is None or lock <= abs(previous_steer) + 0.015
-    if lock >= 0.32:
-        return "steady", 0.0, "green"
-    if force_gentle or lock >= 0.20 or not unwinding:
-        return "gentle", 0.30, "green"
-    if lock >= 0.08:
-        return "more", 0.60, "green"
-    return "full", 1.0, "green"
-
-
-def _incident(
-    latch: CueLatch | None,
-    *,
-    now_t: float,
-    speed_mps: float,
-    in_pits: bool,
-    gear: int,
-    off_track: bool,
-    rear_slip: float,
-    yaw_rate: float,
-) -> str:
-    """Why the cue should drop. Empty when the car is still in a normal approach."""
-    if in_pits:
-        return "pit"
-    if gear < 0:
-        return "reverse"
-    if off_track:
-        return "off"
-    if rear_slip > 6.0 or abs(yaw_rate) > 1.0:
-        return "spin"
-    if latch is None:
-        return ""
-    if latch.applied_t == now_t:
-        return ""
-    if latch.speed_t < -1e8:
-        latch.speed_t = now_t
-        latch.speed = speed_mps
-        return ""
-    elapsed = now_t - latch.speed_t
-    if elapsed >= 0.55:
-        drop = latch.speed - speed_mps
-        latch.speed_t = now_t
-        latch.speed = speed_mps
-        if drop >= 18.0 and latch.speed + drop > 20.0:
-            return "drop"
-    return ""
-
-
-def _settle_ready(
-    zone: str,
-    latch: CueLatch | None,
-    *,
-    corner: str,
-    to_cue: float,
-    to_apex: float,
-    to_throttle: float,
-    now_t: float | None,
-    incident: str,
-) -> str:
-    """GET READY ends at the brake point. A crash, spin, or timeout clears it."""
-    passed = to_apex < -8.0 or (to_apex <= 0.0 and to_throttle < -25.0)
-    if latch is None:
-        if zone == "ready" and to_cue <= 0.0:
-            return "brake"
-        return zone
-    clock = 0.0 if now_t is None else now_t
-    fresh = latch.applied_t != clock
-    if fresh:
-        latch.applied_t = clock
-    if incident and zone != "throttle":
-        latch.suppressed = corner
-        latch.ready_t = None
-        latch.brake_latched = False
-        latch.corner = ""
-        latch.shown_word = ""
-        latch.shown_t = -1e9
-        return "cruise"
-    if passed and latch.suppressed == corner:
-        latch.suppressed = ""
-        latch.corner = ""
-        latch.ready_t = None
-        latch.brake_latched = False
-    if latch.suppressed == corner and not passed:
-        if zone in ("ready", "brake"):
-            latch.shown_word = ""
-            latch.shown_t = -1e9
-            return "cruise"
-        return zone
-    if latch.corner != corner:
-        # A chicane renames itself as corners collapse. That must not restart the 3s cap.
-        latch.corner = corner
-        latch.brake_latched = False
-    if to_cue <= 0.0 and to_apex > 0.0 and zone in ("ready", "brake", "braking"):
-        latch.brake_latched = True
-        latch.ready_t = None
-        if zone == "ready":
-            zone = "brake"
-    if latch.brake_latched and zone == "ready":
-        return "brake"
-    if zone == "ready":
-        if latch.ready_t is None and fresh:
-            latch.ready_t = clock
-        if latch.ready_t is not None and clock - latch.ready_t >= READY_MAX_S:
-            latch.brake_latched = True
-            latch.ready_t = None
-            return "brake"
-    elif fresh and zone != "brake":
-        latch.ready_t = None
-    return zone
-
-
 def hud_state(
     *,
     speed_mps: float,
@@ -508,527 +357,125 @@ def hud_state(
     off_track: bool = False,
     aggression: float = AGGRESSION_DEFAULT,
     lat_limit_g: float = CLASS_G["gt3"][1],
+    decel_g: float = CLASS_G["gt3"][0],
+    curve=None,
 ) -> HudState:
-    """One frame of the HUD. Always includes the current speed.
+    """One frame of the card. The word is a label for one signed pedal.
 
-    A missing reference does not hide the cue. Known corners come from the
-    caller; a fast turn with nothing mapped still gets a live brake point.
+    The pedal comes from the safe-speed curve. Callers that only have saved
+    apexes get a curve built from those apexes. There is no zone clock, no
+    second brake rule, and no mark remembered from an older word.
     """
+    del reference_brake, max_decel, lead_s, extra_m, steer, previous_steer
+    del yaw_rate, throttle_delay_m, reference_throttle, force_gentle, gear
+    from .plan import Pedal, _label, curve_from_points, hold_pedal, pedal_target
+
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
-    if latch is not None and now_t is not None and latch.frame_t == now_t and latch.cached is not None:
-        return latch.cached  # type: ignore[return-value]
-    raw_over = speed_over_radius(speed_mps, yaw_rate, aggression, lat_limit_g) and not off_track and rear_slip < 4.0
-    preview = reactive_point(
-        speed_mps=speed_mps,
-        lap_dist_m=lap_dist_m,
-        length_m=length_m,
-        steer=steer,
-        previous_steer=previous_steer,
-        yaw_rate=yaw_rate,
-        lat_g=lat_g,
-        brake=brake,
-        lat_limit_g=lat_limit_g,
-    )
-    # Curvature has to be there for a tenth before it becomes a word. A
-    # single yaw spike on a straight used to latch BRAKE for the whole hold.
-    # A big steering input is the driver committing to the corner, and it is
-    # not the noisy channel. Yaw still has to hold for a tenth.
-    solid_steer = abs(steer) >= 0.28 and preview is not None
-    confirmed = solid_steer or _radius_confirmed(latch, now_t, raw_over or preview is not None)
-    over_radius = raw_over and confirmed
-    points = collapse_complex(
-        _cover_unmapped(
-            points,
+    if latch is not None and now_t is not None and latch.frame_t == now_t and isinstance(latch.cached, HudState):
+        return latch.cached
+    share = clamp_aggression(aggression)
+    learned = curve is not None and any(curve.observations)
+    env = curve if learned else None
+    if env is None and points and length_m > 100:
+        env = curve_from_points(points, length_m, max(0.8, lat_limit_g) * 9.81)
+    corner = ""
+    near_apex = False
+    if points and length_m > 100:
+        chosen, _to_brake, to_apex, _to_throttle = _active(points, lap_dist_m, length_m)
+        near_apex = abs(to_apex) < 90.0
+        if near_apex:
+            corner = chosen.name
+    if in_pits:
+        plan_signed, word, reason = 0.0, "STEADY", ""
+        phase = "cruise"
+        distance = 0.0
+        safe = 0.0
+    else:
+        raw = pedal_target(
             speed_mps=speed_mps,
-            lap_dist_m=lap_dist_m,
+            dist_m=lap_dist_m,
             length_m=length_m,
-            steer=steer,
-            previous_steer=previous_steer,
-            yaw_rate=yaw_rate,
-            lat_g=lat_g,
+            curve=env,
             brake=brake,
-            allow_live=confirmed,
-            lat_limit_g=lat_limit_g,
-        ),
-        length_m,
-    )
-    if (not points or length_m <= 100) and over_radius:
-        return _present(
-            _ensure_target(
-                HudState(
-                    phase="brake",
-                    speed_mps=speed_mps,
-                    speed_text=speed_text,
-                    headline="BRAKE",
-                    hint="",
-                    next_line="",
-                    bar_fill=1.0,
-                    bar_label="",
-                    brake_guide=0.0,
-                    accent="red",
-                    target_mps=0.0,
-                    corner_name="",
-                    draw_arrow=True,
-                ),
-                steer, rear_slip, lat_g, off_track, throttle, 0.0, speed_mps,
-                reference_throttle, reference_speed, latch, aggression, lat_limit_g,
-            ),
-            latch, now_t,
-        )
-    if not points or length_m <= 100:
-        return _present(
-            _ensure_target(
-                HudState(
-                    phase="learning",
-                    speed_mps=speed_mps,
-                    speed_text=speed_text,
-                    headline="learning lap" if learning or not points else speed_text,
-                    hint="speed",
-                    next_line="",
-                    bar_fill=0.0,
-                    bar_label="",
-                    brake_guide=0.0,
-                    accent="neutral",
-                    target_mps=0.0,
-                    corner_name="",
-                    live_brake=_clamp01(brake),
-                ),
-                steer, rear_slip, lat_g, off_track, throttle, 0.0, speed_mps,
-                reference_throttle, reference_speed, latch, aggression, lat_limit_g,
-            ),
-            latch, now_t,
-        )
-    point, to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
-    share = clamp_aggression(aggression)
-    # Lateral grip sets corner speed with the square root. 85% grip is about 92% speed.
-    point = replace(point, target_mps=point.target_mps * math.sqrt(share))
-    target_text = str(display_speed(point.target_mps, unit))
-    follower = _next_after(points, point, length_m)
-    preview = ""
-    if follower is not None and follower.name != point.name:
-        gap = _ahead(follower.apex_m, point.apex_m, length_m)
-        if 0 < gap < 220:
-            preview = "next " + str(display_speed(follower.target_mps * math.sqrt(share), unit))
-    decel = usable_decel(max_decel, conservative=False, aggression=share)
-    already_slow = speed_mps <= point.target_mps + SPEED_MARGIN_MPS or speed_mps < SLOW_MPS
-    cue_m = 0.0 if already_slow else brake_cue_metres(speed_mps, point.target_mps, decel, lead_s, extra_m)
-    physics_m = stopping_metres(speed_mps, point.target_mps, decel)
-    # to_cue is how far the BRAKE flash still is. It shrinks as speed rises.
-    to_cue = to_apex - cue_m
-    lookout = max(8.0, speed_mps * READY_S)
-    zone = "cruise"
-    if already_slow and to_apex > 0:
-        zone = "braking"
-    elif to_throttle > -25.0 and to_apex <= 0:
-        zone = "throttle"
-    elif to_apex <= 0:
-        zone = "cruise"
-    elif to_cue > lookout:
-        zone = "cruise"
-    elif to_cue > 0:
-        zone = "ready"
-    elif to_apex > physics_m:
-        zone = "brake"
-    else:
-        zone = "braking"
-    zone = _settle_ready(
-        zone,
-        latch,
-        corner=point.name,
-        to_cue=to_cue,
-        to_apex=to_apex,
-        to_throttle=to_throttle,
-        now_t=now_t,
-        incident=_incident(
-            latch,
-            now_t=now_t if now_t is not None else 0.0,
-            speed_mps=speed_mps,
-            in_pits=in_pits,
-            gear=gear,
-            off_track=off_track,
-            rear_slip=rear_slip,
-            yaw_rate=yaw_rate,
-        ),
-    )
-    # Already past the radius the tyres can hold, and not yet a spin. A slide
-    # (big rear slip or off the track) keeps the ease / reset behaviour.
-    if over_radius and not off_track and rear_slip < 4.0:
-        zone = "brake"
-    live = _clamp01(brake)
-    target_pedal = target_brake_pressure(
-        phase=zone,
-        to_brake=to_brake,
-        to_apex=to_apex,
-        speed_mps=speed_mps,
-        target_mps=point.target_mps,
-        entry_mps=point.entry_mps,
-        peak=point.peak_brake,
-        reference_brake=reference_brake,
-        reference_speed=reference_speed,
-        max_decel=max_decel,
-        aggression=share,
-    )
-    show_bar = zone in ("ready", "brake", "braking") and target_pedal > 0.04
-    match = brake_match(live, target_pedal) if show_bar else "dim"
-    pedal = dict(
-        live_brake=live,
-        target_brake=target_pedal if show_bar else 0.0,
-        brake_match=match,
-        show_brake_bar=show_bar,
-        brake_guide=target_pedal if show_bar else 0.0,
-    )
-    seconds = max(0.0, to_cue) / max(speed_mps, 1.0)
-
-    def show(built: HudState) -> HudState:
-        built = _ensure_target(
-            built, steer, rear_slip, lat_g, off_track, throttle, to_apex, point.target_mps,
-            reference_throttle, reference_speed, latch, share, lat_limit_g,
-        )
-        built = _attach_pedal(built, steer, rear_slip, off_track, latch, now_t, share)
-        return _present(built, latch, now_t)
-
-    if zone == "cruise":
-        return show(HudState(
-            "cruise", speed_mps, speed_text, "", "", "",
-            0.0, "", accent="neutral", target_mps=point.target_mps, corner_name=point.name,
-            seconds_to_cue=seconds, **pedal,
-        ))
-    if zone == "ready":
-        fill = 1.0 - _clamp01(to_cue / lookout)
-        return show(HudState(
-            "ready", speed_mps, speed_text, "READY", target_text,
-            preview, fill, target_text, pedal["brake_guide"], "amber", point.target_mps, point.name,
-            seconds_to_cue=seconds,
-            **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
-        ))
-    if zone == "brake":
-        word = "BRAKE" if over_radius else _slow_word(speed_mps, point.target_mps, target_pedal)
-        return show(HudState(
-            "brake", speed_mps, speed_text, word, target_text,
-            preview, 1.0, target_text, pedal["brake_guide"], _word_color(word), point.target_mps, point.name,
-            draw_arrow=True, seconds_to_cue=0.0,
-            **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
-        ))
-    if to_apex > 0:
-        span = max(1.0, point.entry_mps - point.target_mps)
-        remain = speed_mps - point.target_mps
-        fill = _clamp01(remain / span)
-        word = _slow_word(speed_mps, point.target_mps, target_pedal)
-        return show(HudState(
-            "braking", speed_mps, speed_text, word, target_text, preview,
-            fill, target_text, pedal["brake_guide"], _word_color(word), point.target_mps, point.name,
-            draw_arrow=True,
-            **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
-        ))
-    if to_throttle > -25.0:
-        style, target_thr, colour = throttle_advice(
-            steer=steer,
-            previous_steer=previous_steer,
-            yaw_rate=yaw_rate,
-            speed_mps=speed_mps,
-            rear_slip=rear_slip,
             lat_g=lat_g,
-            reference_speed=reference_speed,
-            to_throttle=to_throttle,
-            delay_m=throttle_delay_m,
-            force_gentle=force_gentle,
+            slip=rear_slip,
+            off_track=off_track,
             aggression=share,
+            lat_limit_g=lat_limit_g,
+            decel_g=decel_g,
         )
-        severe = rear_slip > ease_slip(share) * 1.5 or abs(yaw_rate) > 0.8
-        if style == "ease" and not severe and not _slip_held(latch, now_t, True):
-            style, target_thr, colour = "gentle", min(target_thr, 0.35), "green"
-        elif style == "ease":
-            _slip_held(latch, now_t, True)
-        else:
-            _slip_held(latch, now_t, False)
-            if rear_slip > ease_slip(share) and style == "full":
-                style, target_thr = "gentle", min(target_thr, 0.35)
-        live_thr = _clamp01(throttle)
-        show_thr = style != "wait"
-        thr_match = "red" if style == "ease" and colour == "red" else "amber" if style in ("ease", "wait") else brake_match(live_thr, target_thr)
-        thr = dict(
-            live_brake=live,
-            live_throttle=live_thr,
-            target_throttle=target_thr if show_thr else 0.0,
-            show_throttle_bar=show_thr,
-            throttle_match=thr_match,
-        )
-        if style == "ease":
-            return show(HudState(
-                "ease", speed_mps, speed_text, "EASE", "", "",
-                0.0, "", 0.0, colour, point.target_mps, point.name, **thr,
-            ))
-        if style == "wait":
-            return show(HudState(
-                "hold", speed_mps, speed_text, "WAIT", "", "",
-                0.0, "", 0.0, "amber", point.target_mps, point.name, **thr,
-            ))
-        word = {"full": "FULL", "more": "MORE", "steady": "STEADY"}.get(style, "GENTLE")
-        return show(HudState(
-            "throttle", speed_mps, speed_text, word, str(int(round(target_thr * 100))), "",
-            1.0, word, 0.0, "green", point.target_mps, point.name, **thr,
-        ))
-    return show(HudState(
-        "cruise", speed_mps, speed_text, "", "", "",
-        0.0, "", 0.0, "neutral", point.target_mps, point.name,
-    ))
-
-
-def _coast_reason(
-    steer: float,
-    slip: float,
-    lat_g: float,
-    off: bool,
-    speed: float,
-    target: float,
-    to_apex: float,
-    aggression: float = AGGRESSION_DEFAULT,
-    lat_limit_g: float = CLASS_G["gt3"][1],
-) -> str:
-    """Why the car should stay off the throttle. Empty when a positive target is safe.
-
-    Higher aggression waits until the car is closer to the estimated grip limit.
-    """
-    del steer
-    share = clamp_aggression(aggression)
-    if off or slip > ease_slip(share):
-        return "slide"
-    if abs(lat_g) >= max(0.8, lat_limit_g) * share:
-        return "grip"
-    return ""
-
-
-def _throttle_ramp(
-    steer: float,
-    slip: float,
-    lat_g: float,
-    speed: float,
-    reference_throttle: float | None,
-    reference_speed: float | None,
-    aggression: float = AGGRESSION_DEFAULT,
-) -> float:
-    """Continuous throttle from steering unwind, grip left, and how hard the driver asked to push."""
-    share = clamp_aggression(aggression)
-    # Limit uses more of the same unwind. Beginner stays on the gentler curve.
-    boost = share / AGGRESSION_DEFAULT
-    unwind = max(0.0, 1.0 - abs(steer) / 0.50)
-    grip = 1.0
-    lat_start = 0.85 * boost
-    if abs(lat_g) > lat_start:
-        grip = max(0.45, 1.0 - (abs(lat_g) - lat_start) / 0.85)
-    slip_start = 3.2 * boost
-    if slip > slip_start:
-        grip *= max(0.35, 1.0 - (slip - slip_start) / 3.0)
-    physics = min(1.0, (0.15 + 0.85 * unwind * grip) * boost)
-    if abs(steer) < 0.08 and slip < 3.4 * boost and abs(lat_g) < 0.55 * boost:
-        physics = 1.0
-    floor = min(0.28, 0.18 * boost)
-    if reference_throttle is None:
-        if unwind > 0.25 and slip < 3.0 * boost and abs(lat_g) < 1.15 * boost:
-            physics = max(physics, floor)
-        return min(1.0, physics)
-    scale = 1.0
-    if reference_speed and speed > reference_speed + 1.5:
-        scale = max(0.45, reference_speed / max(speed, 1.0))
-    blended = 0.75 * min(1.0, max(0.0, reference_throttle) * scale) + 0.25 * physics
-    if unwind > 0.25 and slip < 3.0 * boost and abs(lat_g) < 1.15 * boost:
-        blended = max(blended, floor)
-    return min(1.0, blended)
-
-
-def _gas_label(thr: float, previous: str, slip: float = 0.0) -> str:
-    """Word from the continuous target, with a gap so MORE and FULL do not chatter."""
-    if slip > 4.0:
-        previous = ""
-    if previous == "FULL" and thr >= 0.78:
-        return "FULL"
-    if previous == "MORE" and 0.40 <= thr < 0.90:
-        return "MORE"
-    if previous == "GENTLE" and 0.12 <= thr < 0.55:
-        return "GENTLE"
-    if thr >= 0.90:
-        return "FULL"
-    if thr >= 0.45:
-        return "MORE"
-    if thr >= 0.10:
-        return "GENTLE"
-    return "STEADY"
-
-
-def _ensure_target(
-    state: HudState,
-    steer: float,
-    slip: float,
-    lat_g: float,
-    off: bool,
-    live_throttle: float,
-    to_apex: float,
-    corner_target: float,
-    reference_throttle: float | None,
-    reference_speed: float | None,
-    latch: CueLatch | None,
-    aggression: float = AGGRESSION_DEFAULT,
-    lat_limit_g: float = CLASS_G["gt3"][1],
-    keep_headline: bool = False,
-) -> HudState:
-    """A pedal target on every on-track frame. Coast only at the grip limit.
-
-    Priority, in order: a slide, a stop already in progress, then a planned
-    brake, then coast at the limit, then throttle. A stop is never rewritten
-    into a throttle word.
-    """
-    live_throttle = _clamp01(live_throttle)
-    brake = state.target_brake
-    headline, hint, accent = state.headline, state.hint, state.accent
-    reason = ""
-    share = clamp_aggression(aggression)
-    if state.live_brake >= 0.25 and state.speed_mps > 30 and slip < 4.0 and not off:
-        # A stop already in progress. Throttle must not replace it, and a light
-        # lift becomes a full brake once the pedal and the speed are both high.
-        want = "BRAKE" if state.speed_mps > 35 and state.live_brake >= 0.35 else "LIFT"
-        if headline not in ("BRAKE", "READY", "EASE", "WAIT") and not (headline == "LIFT" and want == "LIFT"):
-            headline = want
-            accent = "red" if headline == "BRAKE" else "amber"
+        shown = hold_pedal(latch, now_t, raw)
+        # Braking already spends the tyre. A throttle label cannot survive it,
+        # and a brake the plan has already computed is shown at once.
+        if brake >= 0.08 and raw.signed < -0.05:
+            if (
+                isinstance(getattr(latch, "plan_pedal", None), Pedal)
+                and latch.plan_pedal.word in ("BRAKE", "LIFT")
+                and raw.word == "READY"
+            ):
+                raw = Pedal(raw.signed, "LIFT", "", raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+            shown = raw
             if latch is not None:
-                latch.full_locked = False
-            return replace(
-                state,
-                headline=headline,
-                hint=hint,
-                accent=accent,
-                live_throttle=live_throttle,
-                target_throttle=0.0,
-                target_brake=max(brake, state.live_brake),
-                show_pedal=True,
-                reason="",
-            )
-    braking_word = headline in ("BRAKE", "READY", "LIFT") or state.phase in ("ready", "brake")
-    if brake >= 0.12 or braking_word or headline in ("EASE", "WAIT"):
-        thr = 0.0 if brake >= 0.12 or braking_word else _cap_throttle(state.target_throttle, steer, slip, off, share)
-        if latch is not None and braking_word:
-            latch.full_locked = False
-        if headline == "STEADY":
-            reason = _coast_reason(
-                steer, slip, lat_g, off, state.speed_mps, corner_target, to_apex, share, lat_limit_g,
-            )
-            if reason:
-                hint = reason
-    else:
-        reason = _coast_reason(
-            steer, slip, lat_g, off, state.speed_mps, corner_target, to_apex, share, lat_limit_g,
-        )
-        if reason:
-            thr = 0.0
-            headline, hint, accent = "STEADY", reason, "green"
-        else:
-            thr = _throttle_ramp(
-                steer, slip, lat_g, state.speed_mps, reference_throttle, reference_speed, share,
-            )
-            if latch is not None:
-                if off or abs(steer) > 0.16 or slip > 3.8 or brake > 0.2:
-                    latch.full_locked = False
-                elif thr >= 0.90 and abs(steer) < 0.08 and slip < 3.5:
-                    latch.full_locked = True
-                if latch.full_locked and abs(steer) < 0.12 and slip < 3.8 and not off:
-                    thr = 1.0
-            word = _gas_label(thr, latch.gas_word if latch is not None else "", slip)
-            if latch is not None and word in ("FULL", "MORE", "GENTLE", "STEADY"):
-                latch.gas_word = word
-            if word == "STEADY":
-                headline, hint, accent, reason = "STEADY", "grip", "green", "grip"
-                thr = 0.0
-            else:
-                headline, hint, accent = word, str(int(round(thr * 100))), "green"
-                reason = ""
-    if keep_headline:
-        headline, hint, accent = state.headline, state.hint, state.accent
-    return replace(
-        state,
-        headline=headline,
+                latch.plan_pedal = shown
+        elif brake >= 0.08 and shown.signed > 0.0:
+            word, reason = _label(0.0, "coast", False, shown.above, shown.distance_m)
+            shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
+        plan_signed, word, reason = shown.signed, shown.word, shown.reason
+        distance = shown.distance_m
+        safe = shown.safe_mps
+        if points and length_m > 100 and word in ("READY", "BRAKE", "LIFT", "EASE"):
+            corner = chosen.name
+        phase = _phase_for(word, learning=learning and env is None and not points)
+    target_brake = max(0.0, -plan_signed)
+    target_throttle = max(0.0, plan_signed)
+    hint = reason or (str(display_speed(safe, unit)) if word in ("READY", "BRAKE", "LIFT") and safe > 0 else "")
+    if word in ("FULL", "MORE", "GENTLE"):
+        hint = str(int(round(target_throttle * 100)))
+    seconds = distance / max(speed_mps, 1.0) if word == "READY" and speed_mps > 1 else 0.0
+    state = HudState(
+        phase=phase,
+        speed_mps=speed_mps,
+        speed_text=speed_text,
+        headline=word,
         hint=hint,
-        accent=accent,
-        live_throttle=live_throttle,
-        target_throttle=thr,
-        target_brake=brake,
+        next_line="",
+        bar_fill=1.0 if word in ("BRAKE", "READY", "LIFT") else 0.0,
+        bar_label=hint if word in ("READY", "BRAKE") else "",
+        brake_guide=target_brake,
+        accent=_word_color(word),
+        target_mps=safe,
+        corner_name=corner,
+        live_brake=_clamp01(brake),
+        target_brake=target_brake,
+        brake_match="good",
+        show_brake_bar=False,
+        draw_arrow=word in ("BRAKE", "LIFT"),
+        seconds_to_cue=seconds,
+        live_throttle=_clamp01(throttle),
+        target_throttle=target_throttle,
+        show_throttle_bar=False,
+        throttle_match="good",
         show_pedal=True,
         reason=reason,
     )
+    if latch is not None and now_t is not None:
+        latch.frame_t = now_t
+        latch.cached = state
+    return state
 
 
-def _cap_throttle(
-    value: float,
-    steer: float,
-    rear_slip: float,
-    off_track: bool,
-    aggression: float = AGGRESSION_DEFAULT,
-) -> float:
-    """Full throttle only with the wheel nearly straight. A stable corner keeps a little throttle."""
-    boost = clamp_aggression(aggression) / AGGRESSION_DEFAULT
-    if off_track or rear_slip > 4.5 * boost:
-        return 0.0
-    if abs(steer) >= 0.32:
-        return min(value, 0.25 * boost)
-    if abs(steer) >= 0.18:
-        return min(value, 0.45 * boost)
-    if abs(steer) >= 0.08:
-        return min(value, min(1.0, 0.75 * boost))
-    return value
-
-
-def _smooth_target(latch: CueLatch | None, now_t: float | None, brake: float, throttle: float) -> tuple[float, float]:
-    """Ease the white line toward the target. The first frame snaps so it is not stuck at center."""
-    requested = throttle if throttle >= brake else -brake
-    if latch is None or now_t is None:
-        shown = requested
-    elif latch.mark_t < -1e8:
-        latch.smooth_pedal = requested
-        latch.mark_t = now_t
-        shown = requested
-    elif getattr(latch, "_smooth_at", None) == now_t:
-        shown = latch.smooth_pedal
-    else:
-        latch.smooth_pedal += (requested - latch.smooth_pedal) * 0.35
-        latch.mark_t = now_t
-        latch._smooth_at = now_t
-        shown = latch.smooth_pedal
-    if shown >= 0:
-        return 0.0, min(1.0, shown)
-    return min(1.0, -shown), 0.0
-
-
-def _attach_pedal(state, steer, slip, off, latch, now_t, aggression: float = AGGRESSION_DEFAULT) -> HudState:
-    """Live fill is immediate. The white target line eases so it does not jitter."""
-    brake = _clamp01(state.target_brake)
-    throttle = _cap_throttle(state.target_throttle, steer, slip, off, aggression)
-    if brake > 0 and throttle > 0:
-        throttle = 0.0
-    brake, throttle = _smooth_target(latch, now_t, brake, throttle)
-    live = state.live_brake if state.live_brake >= state.live_throttle else state.live_throttle
-    target = brake if brake >= throttle else throttle
-    if target < 0.05 and live < 0.08:
-        match = "good"
-    elif abs(live - target) <= 0.10:
-        match = "good"
-    else:
-        match = "amber"
-    return HudState(
-        state.phase, state.speed_mps, state.speed_text, state.headline, state.hint, state.next_line,
-        state.bar_fill, state.bar_label, state.brake_guide, state.accent, state.target_mps, state.corner_name,
-        live_brake=state.live_brake, target_brake=brake, brake_match=match, show_brake_bar=False,
-        draw_arrow=state.draw_arrow, seconds_to_cue=state.seconds_to_cue,
-        live_throttle=state.live_throttle, target_throttle=throttle, show_throttle_bar=False, throttle_match=match,
-        ahead_brake=0.0, ahead_throttle=0.0, pedal_match=match, show_pedal=True,
-        reason=state.reason,
-    )
-
-
-def _slow_word(speed_mps: float, target_mps: float, pedal: float) -> str:
-    """One word for a stop. A small gap is a lift, not a full brake cue."""
-    if speed_mps <= target_mps + 2.0:
-        return "STEADY"
-    if speed_mps - target_mps < 8.0:
-        return "LIFT"
-    return "BRAKE"
+def _phase_for(word: str, *, learning: bool) -> str:
+    if learning and word in ("FULL", "MORE", "GENTLE", "STEADY"):
+        return "learning"
+    if word == "READY":
+        return "ready"
+    if word in ("BRAKE", "LIFT"):
+        return "brake"
+    if word == "EASE":
+        return "ease"
+    if word == "WAIT":
+        return "hold"
+    return "throttle"
 
 
 def _word_color(word: str) -> str:
@@ -1039,100 +486,6 @@ def _word_color(word: str) -> str:
     if word == "EASE":
         return "amber"
     return "green"
-
-
-def _can_cut(previous: str, word: str) -> bool:
-    """A brake warning replaces a throttle word at once. READY may become BRAKE at once."""
-    if previous not in ("READY", "BRAKE", "LIFT", "STEADY", "GENTLE", "MORE", "FULL", "EASE", "WAIT"):
-        return True
-    if word in ("READY", "BRAKE", "LIFT") and previous in ("FULL", "MORE", "GENTLE", "STEADY"):
-        return True
-    if previous == "READY" and word in ("BRAKE", "LIFT"):
-        return True
-    if previous == "LIFT" and word == "BRAKE":
-        return True
-    if previous == "FULL" and word in ("GENTLE", "MORE", "EASE", "LIFT", "BRAKE", "STEADY"):
-        return True
-    return word == "EASE"
-
-
-def _present(state: HudState, latch: CueLatch | None, now_t: float | None) -> HudState:
-    """Keep one instruction on the card for at least HOLD_S. The speed readout still moves."""
-    if latch is None or now_t is None:
-        return state
-    if latch.frame_t == now_t and isinstance(latch.cached, HudState):
-        return latch.cached
-    word = state.headline
-    age = now_t - latch.shown_t
-    if latch.shown_word and word != latch.shown_word and age < HOLD_S and not _can_cut(latch.shown_word, word):
-        state = HudState(
-            latch.shown_phase or state.phase,
-            state.speed_mps,
-            state.speed_text,
-            latch.shown_word,
-            latch.shown_hint,
-            state.next_line if latch.shown_word else "",
-            state.bar_fill,
-            latch.shown_hint,
-            state.brake_guide,
-            latch.shown_accent,
-            state.target_mps,
-            state.corner_name,
-            live_brake=state.live_brake,
-            target_brake=latch.shown_tb,
-            brake_match=state.brake_match,
-            show_brake_bar=state.show_brake_bar,
-            draw_arrow=state.draw_arrow,
-            seconds_to_cue=state.seconds_to_cue,
-            live_throttle=state.live_throttle,
-            target_throttle=latch.shown_tt,
-            show_throttle_bar=state.show_throttle_bar,
-            throttle_match=state.throttle_match,
-            ahead_brake=state.ahead_brake,
-            ahead_throttle=state.ahead_throttle,
-            pedal_match=state.pedal_match,
-            show_pedal=state.show_pedal,
-            reason=latch.shown_reason,
-        )
-        word = state.headline
-    if word != latch.shown_word:
-        latch.shown_word = word
-        latch.shown_phase = state.phase
-        latch.shown_hint = state.hint
-        latch.shown_accent = state.accent
-        latch.shown_tb = state.target_brake
-        latch.shown_tt = state.target_throttle
-        latch.shown_reason = state.reason or (state.hint if state.hint in ("grip", "too fast", "slide") else "")
-        latch.shown_t = now_t
-    if state.headline == "STEADY" and state.reason not in ("grip", "too fast", "slide"):
-        fallback = state.hint if state.hint in ("grip", "too fast", "slide") else latch.shown_reason or "grip"
-        state = replace(state, reason=fallback, hint=fallback)
-    latch.frame_t = now_t
-    latch.cached = state
-    return state
-
-
-def _slip_held(latch: CueLatch | None, now_t: float | None, hot: bool) -> bool:
-    """EASE waits until the slide has lasted a few tenths, then stays up briefly."""
-    if latch is None or now_t is None:
-        return hot
-    if latch.frame_t == now_t and latch.cached is not None:
-        return latch.ease_on
-    if hot:
-        latch.slip_clear_t = None
-        if latch.slip_since is None:
-            latch.slip_since = now_t
-        if now_t - latch.slip_since >= SLIP_ON_S:
-            latch.ease_on = True
-    else:
-        latch.slip_since = None
-        if latch.ease_on:
-            if latch.slip_clear_t is None:
-                latch.slip_clear_t = now_t
-            elif now_t - latch.slip_clear_t >= SLIP_OFF_S:
-                latch.ease_on = False
-                latch.slip_clear_t = None
-    return latch.ease_on
 
 
 def collapse_complex(points: list[CuePoint], length: float) -> list[CuePoint]:
@@ -1404,99 +757,6 @@ def _steer_apexes(usable, lat_limit: float) -> list[tuple[float, float, float]]:
     return found
 
 
-def reactive_point(
-    *,
-    speed_mps: float,
-    lap_dist_m: float,
-    length_m: float,
-    steer: float,
-    previous_steer: float | None,
-    yaw_rate: float,
-    lat_g: float,
-    brake: float = 0.0,
-    lat_limit_g: float = CLASS_G["gt3"][1],
-) -> CuePoint | None:
-    """A brake point just ahead when curvature is building and nothing is mapped.
-
-    Lap 1 has no corner behind the car yet. Yaw is the curvature. Steering
-    stands in until the car rotates. The word is BRAKE only when this speed
-    is already over the limit that curvature can hold.
-    """
-    del lat_g, brake
-    if length_m <= 100 or speed_mps < 18.0:
-        return None
-    lock = abs(steer)
-    previous = 0.0 if previous_steer is None else abs(previous_steer)
-    turning = lock >= 0.18 and (lock >= 0.28 or lock >= previous + 0.03)
-    yawing = abs(yaw_rate) > 0.12 and speed_mps > 18.0
-    if not turning and not yawing:
-        return None
-    lat_cap = max(0.8, lat_limit_g) * 9.81
-    if abs(yaw_rate) > 0.12 and speed_mps > 12.0:
-        target = math.sqrt(lat_cap * speed_mps / abs(yaw_rate))
-    elif turning:
-        target = math.sqrt(lat_cap * (14.0 / max(lock, 0.18)))
-    else:
-        return None
-    target = max(8.0, target)
-    if speed_mps < target + 3.0:
-        return None
-    decel = CLASS_G["gt3"][0] * 9.81 * BEGINNER_DECEL
-    needed = stopping_metres(speed_mps, target, decel)
-    apex_ahead = max(needed + 15.0, 28.0)
-    apex_m = (lap_dist_m + apex_ahead) % length_m
-    # One stable name so GET READY's 3s cap is not reset every few metres.
-    name = "ahead"
-    return CuePoint(
-        name=name,
-        brake_m=(apex_m - needed) % length_m,
-        apex_m=apex_m,
-        throttle_m=(apex_m + 30.0) % length_m,
-        target_mps=target,
-        entry_mps=speed_mps,
-        peak_brake=0.85,
-    )
-
-
-def _cover_unmapped(
-    points: list[CuePoint],
-    *,
-    speed_mps: float,
-    lap_dist_m: float,
-    length_m: float,
-    steer: float,
-    previous_steer: float | None,
-    yaw_rate: float,
-    lat_g: float,
-    brake: float = 0.0,
-    allow_live: bool = True,
-    lat_limit_g: float = CLASS_G["gt3"][1],
-) -> list[CuePoint]:
-    """Keep a mapped corner. Add a live one only when nothing is coming up."""
-    if length_m <= 100 or not allow_live:
-        return points
-    if points:
-        _point, _to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
-        in_corner = to_throttle >= -30.0 and to_apex <= 45.0
-        approaching = 0.0 < to_apex <= 220.0
-        if in_corner or approaching:
-            return points
-    live = reactive_point(
-        speed_mps=speed_mps,
-        lap_dist_m=lap_dist_m,
-        length_m=length_m,
-        steer=steer,
-        previous_steer=previous_steer,
-        yaw_rate=yaw_rate,
-        lat_g=lat_g,
-        brake=brake,
-        lat_limit_g=lat_limit_g,
-    )
-    if live is None:
-        return points
-    return [*points, live]
-
-
 def merge_cues(existing: list[CuePoint], fresh: list[CuePoint]) -> list[CuePoint]:
     """One corner per apex. A later, tighter safe speed replaces the earlier one."""
     merged = list(existing)
@@ -1561,6 +821,13 @@ def refresh_cues(session, sample) -> list[CuePoint]:
     if sample is not None:
         samples = getattr(getattr(session, "builder", None), "samples", []) or []
         count = len(samples)
+        from .plan import learn_curve
+
+        session._speed_curve = learn_curve(
+            getattr(session, "_speed_curve", None),
+            samples,
+            CLASS_G[car_class(getattr(sample, "car", ""))][1] * 9.81,
+        )
         if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
             session._hud_count = count
             session._hud_scanned = True

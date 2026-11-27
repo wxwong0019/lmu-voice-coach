@@ -317,6 +317,7 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
             gear=sample.gear,
             off_track=sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.5,
             aggression=aggression,
+            curve=getattr(session, "_speed_curve", None),
         )
         if state.phase == "ready":
             if ready_started is None:

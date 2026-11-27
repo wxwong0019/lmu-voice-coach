@@ -185,6 +185,8 @@ class CoachSession:
             reference_speed=ref_speed,
             aggression=getattr(self.settings, "aggression", 0.85),
             lat_limit_g=CLASS_G[car_class(sample.car)][1],
+            decel_g=CLASS_G[car_class(sample.car)][0],
+            curve=getattr(self, "_speed_curve", None),
             throttle_delay_m=self._throttle_delay.get(chosen.name, 0.0) if points else 0.0,
             force_gentle=bool(points and chosen.name in self._throttle_gentle),
             now_t=sample.t,

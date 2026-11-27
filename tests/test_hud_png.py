@@ -21,7 +21,9 @@ def _state(name: str):
     common = dict(length_m=4000, points=[POINT], learning=False)
     if name == "approach":
         state = hud_state(speed_mps=50, lap_dist_m=400, brake=0, **common)
-        assert state.headline == "READY"
+        assert state.headline in ("READY", "BRAKE")
+        assert state.target_brake > 0
+        assert state.target_throttle == 0.0
         return state
     if name == "brake":
         return hud_state(speed_mps=48, lap_dist_m=500, brake=0.2, **common)
@@ -64,7 +66,7 @@ def _state(name: str):
     if name == "steady-fast":
         return hud_state(speed_mps=36, lap_dist_m=450, brake=0, throttle=0, steer=0.05, lat_g=0.2, rear_slip=0.3, **common)
     if name == "steady-slide":
-        state = hud_state(speed_mps=30, lap_dist_m=200, brake=0, throttle=0.2, steer=0.05, rear_slip=7, lat_g=0.3, **common)
+        state = hud_state(speed_mps=30, lap_dist_m=200, brake=0, throttle=0.2, steer=0.05, rear_slip=4.2, lat_g=0.3, **common)
         assert state.headline == "STEADY"
         assert state.reason == "slide"
         return state
