@@ -367,6 +367,8 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         lead_s=getattr(settings, "brake_lead_s", 0.5),
         aggression=getattr(settings, "aggression", 0.85),
         lat_limit_g=CLASS_G[car_class("" if sample is None else sample.car)][1],
+        decel_g=CLASS_G[car_class("" if sample is None else sample.car)][0],
+        curve=getattr(session, "_speed_curve", None),
         extra_m=_lead_extra(session, points, dist, length),
         throttle=0.0 if sample is None else sample.throttle,
         steer=0.0 if sample is None else sample.steering,
