@@ -367,7 +367,7 @@ def hud_state(
     second brake rule, and no mark remembered from an older word.
     """
     del reference_brake, max_decel, lead_s, extra_m, steer, previous_steer
-    del yaw_rate, throttle_delay_m, reference_throttle, force_gentle, gear
+    del throttle_delay_m, reference_throttle, force_gentle, gear
     from .plan import Pedal, _label, curve_from_points, hold_pedal, pedal_target
 
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
@@ -403,23 +403,23 @@ def hud_state(
             aggression=share,
             lat_limit_g=lat_limit_g,
             decel_g=decel_g,
+            yaw_rate=yaw_rate,
         )
         shown = hold_pedal(latch, now_t, raw)
-        # Braking already spends the tyre. A throttle label cannot survive it,
-        # and a brake the plan has already computed is shown at once.
-        if brake >= 0.08 and raw.signed < -0.05:
-            if (
-                isinstance(getattr(latch, "plan_pedal", None), Pedal)
-                and latch.plan_pedal.word in ("BRAKE", "LIFT")
-                and raw.word == "READY"
-            ):
-                raw = Pedal(raw.signed, "LIFT", "", raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+        # A throttle label cannot survive the brake pedal or a loose rear.
+        # If the plan has already computed a brake, that replaces the throttle
+        # word at once. It does not replace a coast or a brake word, so a yaw
+        # wobble while he is already braking cannot rename the card every frame.
+        if shown.signed > 0.0 and brake >= 0.08 and raw.signed < -0.05:
             shown = raw
             if latch is not None:
                 latch.plan_pedal = shown
-        elif brake >= 0.08 and shown.signed > 0.0:
-            word, reason = _label(0.0, "coast", False, shown.above, shown.distance_m)
+        elif shown.signed > 0.0 and (brake >= 0.08 or rear_slip > 3.5):
+            kind = "coast" if brake >= 0.08 else "steady-slide"
+            word, reason = _label(0.0, kind, False, shown.above, shown.distance_m)
             shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
+            if latch is not None:
+                latch.plan_pedal = shown
         plan_signed, word, reason = shown.signed, shown.word, shown.reason
         distance = shown.distance_m
         safe = shown.safe_mps
