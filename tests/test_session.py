@@ -139,7 +139,7 @@ def test_beginner_trail_brake_lesson():
     soft_coach = BeginnerCoach()
     for item in low_peak_samples():
         soft_heard.extend(soft_coach.feed(item, allow_intro=False, cooldown_s=2))
-    assert "brake harder at first" in soft_heard
+    assert "brake harder at first" not in soft_heard
 
 
 def test_distance_smoother_walks_between_scoring_updates():

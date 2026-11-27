@@ -83,12 +83,14 @@ def test_mark_and_word_agree_and_the_brake_owns_the_tyre():
                 continue
             checked += 1
             word = state.headline
-            if word in BRAKE_WORDS:
+            if word in BRAKE_WORDS and not (word == "LIFT" and state.reason == "slide"):
                 assert state.target_throttle == 0.0, (path.name, sample.lap_dist_m, word)
                 assert state.target_brake > 0.05, (path.name, sample.lap_dist_m, word, state.target_brake)
             elif word in GAS_WORDS:
                 assert state.target_brake == 0.0, (path.name, sample.lap_dist_m, word)
                 assert state.target_throttle > 0.05, (path.name, sample.lap_dist_m, word)
+            elif word == "LIFT" and state.reason == "slide":
+                assert state.target_brake == 0.0 and state.target_throttle == 0.0
             elif word in ("STEADY", "EASE"):
                 assert state.target_brake == 0.0 and state.target_throttle == 0.0
             if sample.brake > 0.08:
@@ -120,7 +122,9 @@ def test_every_ready_is_followed_by_brake_and_the_word_does_not_chatter():
                 raise AssertionError(f"{path.name} READY at the previous stop was not followed by BRAKE before {word} at {sample.lap_dist_m:.0f} m")
             if word != previous:
                 changes.append(sample.t)
-                side = "brake" if word in BRAKE_WORDS else "gas" if word in GAS_WORDS else None
+                # A slide LIFT is "come off the power", not the brake pedal flipping.
+                slide_lift = word == "LIFT" and state.reason == "slide"
+                side = "brake" if word in BRAKE_WORDS and not slide_lift else "gas" if word in GAS_WORDS else None
                 if family in ("brake", "gas") and side in ("brake", "gas") and side != family:
                     reversals.append(sample.t)
                 if side:
@@ -193,8 +197,8 @@ def test_live_yaw_is_a_curve_input_on_a_first_sighting():
         dist_m=2800.0, length_m=4536.0, curve=None, brake=0.0, lat_g=1.1,
         slip=1.0, off_track=False, aggression=0.85, lat_limit_g=1.55, decel_g=1.65,
     )
-    # 210 km/h on a 120 m radius. That is the 2839 m kink, pedal still up.
-    over = pedal_target(speed_mps=58.0, yaw_rate=58.0 / 120.0, **common)
+    # 210 km/h on a 120 m radius, wheel already turned with the yaw. Pedal still up.
+    over = pedal_target(speed_mps=58.0, yaw_rate=58.0 / 120.0, steer=0.40, front_slip=0.3, **common)
     assert over.word in ("BRAKE", "LIFT", "READY")
     assert over.signed < 0
     # Sweeper: 180 km/h, yaw 0.10. The radius still holds it.
@@ -202,6 +206,73 @@ def test_live_yaw_is_a_curve_input_on_a_first_sighting():
     assert sweeper.word != "BRAKE"
     assert sweeper.signed >= 0
     # 160 km/h on a 155 m radius. He is not over it.
-    kink = pedal_target(speed_mps=44.5, yaw_rate=44.5 / 155.0, lat_g=1.0, **{k: v for k, v in common.items() if k != "lat_g"})
+    kink = pedal_target(speed_mps=44.5, yaw_rate=44.5 / 155.0, steer=0.25, lat_g=1.0, **{k: v for k, v in common.items() if k != "lat_g"})
     assert kink.word != "READY"
     assert kink.word != "BRAKE"
+
+
+def test_off_track_slides_and_throttle_on_every_recording():
+    """The v0.3.5 guards, on the saved laps."""
+    from lmu_voice_coach.coach import past_the_edge
+    from lmu_voice_coach.plan import yaw_ahead
+
+    checked = 0
+    for path in _recordings():
+        samples, frames = _replay(path)
+        for sample, state in zip(samples, frames):
+            if state is None or sample.in_pits:
+                continue
+            checked += 1
+            inside = abs(sample.lateral_m) <= abs(sample.track_edge_m)
+            if inside:
+                assert not past_the_edge(sample), (path.name, sample.lap_dist_m)
+            if sample.rear_slip > 3.5:
+                assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m, sample.rear_slip)
+            if sample.throttle > 0.05 and yaw_ahead(sample.steering, sample.yaw_rate, sample.speed_mps):
+                assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m)
+            loose = sample.rear_slip >= 2.0 and abs(sample.steering) >= 0.18 and abs(sample.lat_g) >= 1.1
+            if loose:
+                assert state.headline not in ("MORE", "FULL"), (
+                    path.name, sample.t, sample.lap_dist_m, state.headline, sample.lat_g, sample.rear_slip,
+                )
+    assert checked > 1000
+
+
+def test_a_one_frame_g_dip_cannot_become_full():
+    from lmu_voice_coach.hud import CueLatch, hud_state
+
+    latch = CueLatch()
+    loaded = dict(
+        speed_mps=28.0, lap_dist_m=3685.0, length_m=4536.0, brake=0.0, points=[],
+        steer=0.15, yaw_rate=0.12, rear_slip=1.4, throttle=0.2, latch=latch,
+    )
+    hud_state(lat_g=1.25, now_t=10.0, **loaded)
+    dipped = hud_state(lat_g=0.45, now_t=10.03, **loaded)
+    assert dipped.headline != "FULL"
+
+
+def test_u22buq_laps_close_once_and_the_reported_moments_change():
+    path = Path(__file__).resolve().parent / "recordings" / "Fuji_v034_u22buq.lmurec"
+    assert path.exists()
+    samples, _marks, _header = load_recording(path)
+    session = CoachSession(settings=Settings())
+    spoken_off_inside = 0
+    for sample in samples:
+        before = len(session.phrases_spoken)
+        session.feed(sample)
+        if "you went off track" in session.phrases_spoken[before:]:
+            from lmu_voice_coach.coach import past_the_edge
+            if not past_the_edge(sample):
+                spoken_off_inside += 1
+    assert spoken_off_inside == 0
+    assert session.phrases_spoken.count("you went off track") < 8
+    gaps = [b - a for a, b in zip(session.finish_times, session.finish_times[1:])]
+    assert gaps
+    assert min(gaps) >= 1.0
+    text = " | ".join(session.phrases_spoken)
+    assert "2:04.9" in text
+    assert "2:22.8" in text or "2:22.9" in text
+    assert "matched your best, 2:15.8" not in text
+    # The out-lap is the only discard. The one-sample phantoms are gone.
+    assert session.phrases_spoken.count("that lap didn't count") == 1
+    assert session.status_note != "incomplete"

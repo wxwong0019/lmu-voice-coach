@@ -77,6 +77,15 @@ class CoachSession:
     _throttle_delay: dict[str, float] = field(default_factory=dict)
     _throttle_gentle: set[str] = field(default_factory=set)
     _last_steer: float = 0.0
+    off_track: object = None
+    finish_times: list[float] = field(default_factory=list)
+    _rear_slip: float = 0.0
+    _slip_t: float | None = None
+    _slip_rise: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.off_track, OffTrack):
+            self.off_track = OffTrack()
 
     def load_reference(self, trace: LapTrace, lap_time_s: float) -> None:
         self.reference = trace
@@ -114,8 +123,10 @@ class CoachSession:
             self.lap_seen = sample.lap_number
 
         cues: list[Cue] = []
+        self.off_track.update(sample)
         finished = self.builder.push(sample)
         if finished is not None:
+            self.finish_times.append(sample.t)
             cues.extend(self._on_lap(finished, sample))
         if self.reference is None:
             allow_intro = self.settings.verbosity != "quiet"
@@ -137,6 +148,9 @@ class CoachSession:
         if cues:
             self.last_tip = cues[-1].text
             self.phrases_spoken.extend(cue.text for cue in cues)
+        # Off track leaves the tip line as soon as he is back inside the width.
+        if not self.off_track.active and self.last_tip == "you went off track":
+            self.last_tip = ""
         return cues
 
     def _short_calls(self, sample: Sample) -> list[Cue]:
@@ -149,7 +163,7 @@ class CoachSession:
         from .hud import _active
 
         extra = 0.0
-        off = sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.5
+        off = self.off_track.active
         if points:
             chosen, _to_brake, to_apex, _to_throttle = _active(points, sample.lap_dist_m, sample.track_length_m)
             extra = self._brake_earlier.get(chosen.name, 0.0)
@@ -180,7 +194,9 @@ class CoachSession:
             previous_steer=self._last_steer,
             yaw_rate=sample.yaw_rate,
             rear_slip=sample.rear_slip,
+            front_slip=sample.front_slip,
             lat_g=sample.lat_g,
+            slip_rising=rear_slip_rising(self, sample),
             reference_throttle=ref_throttle,
             reference_speed=ref_speed,
             aggression=getattr(self.settings, "aggression", 0.85),
@@ -508,8 +524,12 @@ class CoachSession:
             self._lock_seen = True
         if sample.rear_slip > 6.0 and sample.speed_mps > 12:
             self._spin_seen = True
-        if _off_track(sample):
+        # Only while he is still outside. Coming back inside drops the flag
+        # so the line cannot fire, or stay, on the straight afterwards.
+        if self.off_track.active:
             self._off_seen = True
+        else:
+            self._off_seen = False
         if not (self._lock_seen or self._spin_seen or self._off_seen):
             return None
         if not _clear_to_talk(sample):
@@ -586,12 +606,63 @@ def _samples_cover(samples: list[Sample], start_m: float, end_m: float, length: 
     return False
 
 
+EDGE_MARGIN_M = 1.5
+EDGE_HOLD_S = 0.30
+
+
+def past_the_edge(sample: Sample) -> bool:
+    """True when the car is past the painted edge on either side.
+
+    A negative mTrackEdge is the boundary on the other side of the centre
+    line, not an off-track flag. Kerbs sit inside the margin.
+    """
+    edge = abs(sample.track_edge_m)
+    if edge < 0.5:
+        return False
+    return abs(sample.lateral_m) > edge + EDGE_MARGIN_M
+
+
+class OffTrack:
+    """Off track only after the car has been past the edge for a few tenths."""
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+        self.active: bool = False
+        self.seen_t: float | None = None
+
+    def update(self, sample: Sample) -> bool:
+        if self.seen_t is not None and sample.t == self.seen_t:
+            return self.active
+        self.seen_t = sample.t
+        if past_the_edge(sample):
+            if self.since is None:
+                self.since = sample.t
+            self.active = sample.t - self.since >= EDGE_HOLD_S
+        else:
+            self.since = None
+            self.active = False
+        return self.active
+
+
+def rear_slip_rising(session, sample: Sample) -> bool:
+    """True when rear slip is climbing while the wheel is still turned.
+
+    Repeated calls on the same timestamp return the same answer, so the card
+    and the glass agree.
+    """
+    if getattr(session, "_slip_t", None) == sample.t:
+        return bool(getattr(session, "_slip_rise", False))
+    previous = float(getattr(session, "_rear_slip", 0.0) or 0.0)
+    rising = sample.rear_slip >= 1.5 and sample.rear_slip > previous + 0.35 and abs(sample.steering) > 0.12
+    session._rear_slip = sample.rear_slip
+    session._slip_t = sample.t
+    session._slip_rise = rising
+    return rising
+
+
 def _off_track(sample: Sample) -> bool:
-    if sample.track_edge_m < -0.3:
-        return True
-    if sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.4:
-        return True
-    return False
+    """Instant edge test. The spoken line and the pedal use OffTrack.active."""
+    return past_the_edge(sample)
 
 
 def _clear_to_talk(sample: Sample) -> bool:

@@ -347,6 +347,8 @@ def hud_state(
     yaw_rate: float = 0.0,
     rear_slip: float = 0.0,
     lat_g: float = 0.0,
+    front_slip: float = 0.0,
+    slip_rising: bool = False,
     throttle_delay_m: float = 0.0,
     reference_throttle: float | None = None,
     force_gentle: bool = False,
@@ -366,9 +368,9 @@ def hud_state(
     apexes get a curve built from those apexes. There is no zone clock, no
     second brake rule, and no mark remembered from an older word.
     """
-    del reference_brake, max_decel, lead_s, extra_m, steer, previous_steer
+    del reference_brake, max_decel, lead_s, extra_m, previous_steer
     del throttle_delay_m, reference_throttle, force_gentle, gear
-    from .plan import Pedal, _label, curve_from_points, hold_pedal, pedal_target
+    from .plan import Pedal, _label, curve_from_points, hold_pedal, pedal_target, ramp_positive
 
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
     if latch is not None and now_t is not None and latch.frame_t == now_t and isinstance(latch.cached, HudState):
@@ -404,7 +406,12 @@ def hud_state(
             lat_limit_g=lat_limit_g,
             decel_g=decel_g,
             yaw_rate=yaw_rate,
+            steer=steer,
+            front_slip=front_slip,
+            throttle=throttle,
+            slip_rising=slip_rising,
         )
+        raw = ramp_positive(latch, now_t, raw, lat_g, steer)
         shown = hold_pedal(latch, now_t, raw)
         # A throttle label cannot survive the brake pedal or a loose rear.
         # If the plan has already computed a brake, that replaces the throttle
@@ -414,8 +421,13 @@ def hud_state(
             shown = raw
             if latch is not None:
                 latch.plan_pedal = shown
-        elif shown.signed > 0.0 and (brake >= 0.08 or rear_slip > 3.5):
-            kind = "coast" if brake >= 0.08 else "steady-slide"
+        elif shown.signed > 0.0 and brake >= 0.08:
+            word, reason = _label(0.0, "coast", False, shown.above, shown.distance_m)
+            shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
+            if latch is not None:
+                latch.plan_pedal = shown
+        elif shown.signed > 0.0 and rear_slip > 3.5:
+            kind = "lift" if throttle > 0.05 else "steady-slide"
             word, reason = _label(0.0, kind, False, shown.above, shown.distance_m)
             shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
             if latch is not None:

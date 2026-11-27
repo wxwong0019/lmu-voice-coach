@@ -194,9 +194,34 @@ def test_lockup_spin_and_off_track_are_spoken_with_a_reference():
 
     off = CoachSession(settings=Settings())
     off.reference = object()
-    off.feed(sample(t=1, lap_dist_m=100, track_edge_m=-1.2, speed_mps=30, brake=0.8, lap_number=2))
-    heard = off.feed(sample(t=3, lap_dist_m=180, brake=0, steering=0.0, speed_mps=30, lap_number=2))
+    # A negative edge with the car still inside the width is not off track.
+    off.feed(sample(t=1, lap_dist_m=100, track_edge_m=-6.0, lateral_m=-0.6, speed_mps=40, brake=0.0, steering=0.0, lap_number=2))
+    quiet = off.feed(sample(t=1.4, lap_dist_m=120, track_edge_m=-6.0, lateral_m=-0.6, speed_mps=40, brake=0.0, steering=0.0, lap_number=2))
+    assert quiet == []
+    # Past the edge and held. One sample would not count. He is still
+    # braking, so the line waits until the wheel is straight.
+    for step in range(8):
+        off.feed(sample(
+            t=2.0 + step * 0.05,
+            lap_dist_m=140 + step,
+            track_edge_m=8.0,
+            lateral_m=12.0,
+            speed_mps=30,
+            brake=0.8,
+            steering=0.4,
+            lap_number=2,
+        ))
+    heard = off.feed(sample(
+        t=2.5, lap_dist_m=160, track_edge_m=8.0, lateral_m=12.0,
+        speed_mps=30, brake=0.0, steering=0.0, lap_number=2,
+    ))
     assert [cue.text for cue in heard] == ["you went off track"]
+    back = off.feed(sample(
+        t=3.0, lap_dist_m=200, track_edge_m=8.0, lateral_m=1.0,
+        speed_mps=32, brake=0.0, steering=0.0, lap_number=2,
+    ))
+    assert back == []
+    assert off.last_tip != "you went off track"
 
 
 def test_align_line_flips_track_out_into_the_reference_frame():

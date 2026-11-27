@@ -118,8 +118,9 @@ def test_steady_is_only_for_the_grip_limit():
         speed_mps=22, lap_dist_m=575, length_m=4000, brake=0, throttle=0.2,
         steer=0.35, lat_g=0.7, rear_slip=1.0, points=[_point()],
     )
-    assert stable.headline in ("MORE", "FULL")
-    assert stable.target_throttle > 0.4
+    # The wheel is still turned, so the word stays under MORE.
+    assert stable.headline == "GENTLE"
+    assert stable.target_throttle >= 0.4
     assert stable.target_brake == 0.0
     limited = hud_state(
         speed_mps=24, lap_dist_m=575, length_m=4000, brake=0, throttle=0.4,
@@ -215,27 +216,27 @@ def test_a_spin_makes_the_next_throttle_cue_gentler():
 def test_get_ready_becomes_brake_at_the_brake_point_and_clears_after_a_crash():
     from lmu_voice_coach.hud import CueLatch
 
-    ready_at = []
+    approach = []
     brake_at = None
     for dist in range(300, 560):
         state = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0, points=[_point()])
-        if state.phase == "ready":
-            ready_at.append(dist)
-            assert state.headline == "READY"
-            assert state.target_brake > 0
+        # A stop that is still a few seconds away is LIFT. READY is the last
+        # part of that, once the point is close. Either one comes before BRAKE.
+        if state.headline in ("READY", "LIFT") and state.target_brake > 0.05:
+            approach.append(dist)
             assert state.target_throttle == 0
-        elif state.phase == "brake" and brake_at is None:
+        elif state.headline == "BRAKE" and brake_at is None:
             brake_at = dist
-    assert ready_at
+    assert approach
     assert brake_at is not None
-    assert brake_at > ready_at[0]
+    assert brake_at > approach[0]
     for dist in range(brake_at, 560):
         later = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0.2, points=[_point()])
         assert later.headline != "READY"
         assert later.target_throttle == 0
 
     crashed = hud_state(
-        speed_mps=48, lap_dist_m=float(ready_at[0]), length_m=4000, brake=0, points=[_point()],
+        speed_mps=48, lap_dist_m=float(approach[0]), length_m=4000, brake=0, points=[_point()],
         off_track=True, rear_slip=8.0, yaw_rate=1.4,
     )
     assert crashed.headline == "EASE"

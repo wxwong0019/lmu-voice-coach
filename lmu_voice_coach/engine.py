@@ -457,6 +457,8 @@ class Engine:
             snap.voice_line = self._voice_line()
             if phrases:
                 snap.last_tip = phrases[-1].text
+            elif self.session.last_tip == "" and snap.last_tip == "you went off track":
+                snap.last_tip = ""
             if sample is None and self.settings.overlay_enabled:
                 snap.overlay = OverlayInputs(last_tip=status or "Waiting for a driving sample")
             if sample is not None:
