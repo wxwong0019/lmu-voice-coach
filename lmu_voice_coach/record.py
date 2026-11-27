@@ -278,7 +278,7 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
             if ready_started is None:
                 ready_started = sample.t
         else:
-            if ready_started is not None and sample.t - ready_started > 3.0:
+            if ready_started is not None and sample.t - ready_started > 3.6:
                 summary.stuck_ready_s.append(sample.t - ready_started)
             ready_started = None
         if state.phase == "brake" and brake_t is None:
@@ -305,7 +305,7 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
                 "cue": cue_text,
             }
         )
-    if ready_started is not None and samples and samples[-1].t - ready_started > 3.0:
+    if ready_started is not None and samples and samples[-1].t - ready_started > 3.6:
         summary.stuck_ready_s.append(samples[-1].t - ready_started)
     target = csv_path or path.with_suffix(".cues.csv")
     with target.open("w", encoding="utf-8", newline="") as handle:
