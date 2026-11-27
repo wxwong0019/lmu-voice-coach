@@ -72,6 +72,7 @@ class CueLatch:
     slip_since: float | None = None
     slip_clear_t: float | None = None
     ease_on: bool = False
+    over_since: float | None = None
     frame_t: float | None = None
     cached: object = None
     mark_brake: float = 0.0
@@ -88,6 +89,7 @@ class CueLatch:
         self.shown_t = -1e9
         self.ease_on = False
         self.slip_since = None
+        self.over_since = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,16 +193,18 @@ def grip_speed(speed_mps: float, yaw_rate: float, kappa: float, lat_limit: float
     """Fastest speed this bend can hold. One formula for the driven line and for live yaw.
 
     Path curvature and yaw/speed are the same kappa. The limit is sqrt(a / kappa).
-    If the car is already slower than that, the slower speed is kept.
+    This is the corner's speed, not the speed the car happened to be doing.
     """
+    safe = max(0.0, lat_limit)
     caps: list[float] = []
     if kappa > 1e-4:
-        caps.append(math.sqrt(lat_limit / kappa))
-    if abs(yaw_rate) > 0.15 and speed_mps > 8.0:
-        caps.append(math.sqrt(lat_limit * speed_mps / abs(yaw_rate)))
+        caps.append(math.sqrt(safe / kappa))
+    # Below ~12 m/s a small yaw wobble is a huge kappa. Ignore it.
+    if abs(yaw_rate) > 0.12 and speed_mps > 12.0:
+        caps.append(math.sqrt(safe * speed_mps / abs(yaw_rate)))
     if not caps:
-        return max(12.0, speed_mps)
-    return max(12.0, min(speed_mps, min(caps)))
+        return max(8.0, speed_mps)
+    return max(8.0, min(caps))
 
 
 def speed_over_radius(speed_mps: float, yaw_rate: float, aggression: float = AGGRESSION_DEFAULT, lat_limit_g: float = CLASS_G["gt3"][1]) -> bool:
@@ -209,12 +213,28 @@ def speed_over_radius(speed_mps: float, yaw_rate: float, aggression: float = AGG
     A fast sweeper that is still inside that limit is not a brake. The check
     fires only once the car is already a few metres per second over it.
     """
-    if speed_mps < 25.0 or abs(yaw_rate) < 0.2:
+    # 25 m/s and 0.12 rad/s keep a slow crawl, and a one-sample yaw wobble
+    # on a straight, out of this check. The caller still waits a tenth
+    # before the word changes, so a single spike cannot latch BRAKE.
+    if speed_mps < 25.0 or abs(yaw_rate) < 0.12:
         return False
     radius = speed_mps / abs(yaw_rate)
     allowed = max(0.8, lat_limit_g) * clamp_aggression(aggression) * 9.81
     limit = math.sqrt(max(1.0, allowed * radius))
     return speed_mps > limit + 3.0
+
+
+def _radius_confirmed(latch: CueLatch | None, now_t: float | None, hot: bool) -> bool:
+    """A live brake from yaw has to last a tenth. One noisy sample must not stick."""
+    if not hot:
+        if latch is not None:
+            latch.over_since = None
+        return False
+    if latch is None or now_t is None:
+        return True
+    if latch.over_since is None:
+        latch.over_since = now_t
+    return now_t - latch.over_since >= 0.12
 
 
 def usable_decel(max_decel: float | None, *, conservative: bool, aggression: float | None = None) -> float:
@@ -495,23 +515,43 @@ def hud_state(
     caller; a fast turn with nothing mapped still gets a live brake point.
     """
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
-    points = collapse_complex(
-        _cover_unmapped(
-        points,
+    if latch is not None and now_t is not None and latch.frame_t == now_t and latch.cached is not None:
+        return latch.cached  # type: ignore[return-value]
+    raw_over = speed_over_radius(speed_mps, yaw_rate, aggression, lat_limit_g) and not off_track and rear_slip < 4.0
+    preview = reactive_point(
         speed_mps=speed_mps,
         lap_dist_m=lap_dist_m,
         length_m=length_m,
         steer=steer,
         previous_steer=previous_steer,
         yaw_rate=yaw_rate,
+        lat_g=lat_g,
+        brake=brake,
+        lat_limit_g=lat_limit_g,
+    )
+    # Curvature has to be there for a tenth before it becomes a word. A
+    # single yaw spike on a straight used to latch BRAKE for the whole hold.
+    # A big steering input is the driver committing to the corner, and it is
+    # not the noisy channel. Yaw still has to hold for a tenth.
+    solid_steer = abs(steer) >= 0.28 and preview is not None
+    confirmed = solid_steer or _radius_confirmed(latch, now_t, raw_over or preview is not None)
+    over_radius = raw_over and confirmed
+    points = collapse_complex(
+        _cover_unmapped(
+            points,
+            speed_mps=speed_mps,
+            lap_dist_m=lap_dist_m,
+            length_m=length_m,
+            steer=steer,
+            previous_steer=previous_steer,
+            yaw_rate=yaw_rate,
             lat_g=lat_g,
             brake=brake,
+            allow_live=confirmed,
+            lat_limit_g=lat_limit_g,
         ),
         length_m,
     )
-    if latch is not None and now_t is not None and latch.frame_t == now_t and latch.cached is not None:
-        return latch.cached  # type: ignore[return-value]
-    over_radius = speed_over_radius(speed_mps, yaw_rate, aggression, lat_limit_g) and not off_track and rear_slip < 4.0
     if (not points or length_m <= 100) and over_radius:
         return _present(
             _ensure_target(
@@ -706,7 +746,13 @@ def hud_state(
         live_thr = _clamp01(throttle)
         show_thr = style != "wait"
         thr_match = "red" if style == "ease" and colour == "red" else "amber" if style in ("ease", "wait") else brake_match(live_thr, target_thr)
-        thr = dict(live_throttle=live_thr, target_throttle=target_thr if show_thr else 0.0, show_throttle_bar=show_thr, throttle_match=thr_match)
+        thr = dict(
+            live_brake=live,
+            live_throttle=live_thr,
+            target_throttle=target_thr if show_thr else 0.0,
+            show_throttle_bar=show_thr,
+            throttle_match=thr_match,
+        )
         if style == "ease":
             return show(HudState(
                 "ease", speed_mps, speed_text, "EASE", "", "",
@@ -1120,11 +1166,13 @@ def collapse_complex(points: list[CuePoint], length: float) -> list[CuePoint]:
 
         lead = max(group, key=_before)
         last = group[-1]
+        # The slow speed belongs at the corner that is actually slow. Using the
+        # last apex made the brake zone start after the first corner of a complex.
         merged.append(
             CuePoint(
                 name=f"CX{index}",
                 brake_m=lead.brake_m,
-                apex_m=last.apex_m % length,
+                apex_m=slow.apex_m % length,
                 throttle_m=last.throttle_m % length,
                 target_mps=slow.target_mps,
                 entry_mps=max(point.entry_mps for point in group),
@@ -1242,7 +1290,7 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
     if observed > 1.0:
         decel = max(decel, min(observed, 30.0))
     spaced = _spaced_indices(usable)
-    curve: list[tuple[float, float, float]] = []
+    curve: list[tuple[float, float, float, float, float]] = []
     for slot in range(1, len(spaced) - 1):
         i0, i1, i2 = spaced[slot - 1], spaced[slot], spaced[slot + 1]
         x0, z0 = usable[i0].x, usable[i0].z
@@ -1255,34 +1303,67 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
             continue
         area = abs((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) * 0.5
         kappa = 4.0 * area / (a * b * c)
-        speed = usable[i1].speed_mps
-        yaw = abs(getattr(usable[i1], "yaw_rate", 0.0) or 0.0)
-        if speed * speed * kappa > lat_limit * 0.55 and kappa > 0.004:
-            curve.append((usable[i1].lap_dist_m, kappa, speed, yaw))
+        here = usable[i1]
+        speed = here.speed_mps
+        yaw = abs(getattr(here, "yaw_rate", 0.0) or 0.0)
+        slip = abs(getattr(here, "rear_slip", 0.0) or 0.0)
+
+        def _slipped(point) -> bool:
+            return abs(getattr(point, "rear_slip", 0.0) or 0.0) > 3.5
+
+        # A spin's path is a kink of a few metres, not a corner. Radius under
+        # about 22 m is that kink. A gentle sweeper (radius over 250 m) is
+        # not a brake corner either. The kink shows up in the neighbours.
+        if _slipped(usable[i0]) or _slipped(here) or _slipped(usable[i2]):
+            continue
+        if speed < 10.0 or not (0.004 < kappa < 0.045):
+            continue
+        if speed * speed * kappa <= lat_limit * 0.45:
+            continue
+        curve.append((here.lap_dist_m, kappa, speed, yaw, slip))
     apexes: list[tuple[float, float, float]] = []
     if curve:
-        groups: list[list[tuple[float, float, float]]] = [[curve[0]]]
+        groups: list[list[tuple[float, float, float, float, float]]] = [[curve[0]]]
         for item in curve[1:]:
-            if 0 <= item[0] - groups[-1][-1][0] < 40:
+            # One corner, not the first mild chord. A bend can run ~80 m.
+            if 0 <= item[0] - groups[-1][-1][0] < 45:
                 groups[-1].append(item)
             else:
                 groups.append([item])
         for group in groups:
-            apex_m, kappa, speed, yaw = max(group, key=lambda row: row[1])
-            target = grip_speed(speed, yaw, kappa, lat_limit)
+            _apex_m, kappa, speed, yaw, slip = max(group, key=lambda row: row[1])
+            # Where the bend becomes this tight, not the noisiest sample in it.
+            # A constant-radius corner then starts at its entry, which is where
+            # the car has to already be at the safe speed.
+            opened = next(row for row in group if row[1] >= kappa * 0.75)
+            apex_m, _kappa, speed, yaw, slip = opened
+            kappa = max(row[1] for row in group)
+            target = math.sqrt(lat_limit / kappa)
+            # Yaw can see a kink the 6 m chord still averages out, but only
+            # while the car is following the line. A slide's yaw is not the corner.
+            if slip < 2.5 and 0.12 < yaw < 0.9 and speed > 12.0:
+                target = min(target, math.sqrt(lat_limit * speed / yaw))
+            target = max(8.0, target)
             apexes.append((apex_m, target, max(speed, target + 8.0)))
-    apexes.extend(_steer_apexes(usable))
-    apexes.sort(key=lambda row: row[0])
+    # The driven line wins. A steer-only guess is used where x/z had no bend,
+    # and it must not replace a tighter (or a looser) measured apex nearby.
     kept: list[tuple[float, float, float]] = []
     for apex_m, target, entry in apexes:
-        if kept and 0 <= apex_m - kept[-1][0] < 45:
+        if kept and 0 <= apex_m - kept[-1][0] < 55:
+            if target < kept[-1][1]:
+                kept[-1] = (apex_m, target, max(entry, kept[-1][2]))
             continue
         kept.append((apex_m, target, entry))
+    for apex_m, target, entry in _steer_apexes(usable, lat_limit):
+        if any(abs(apex_m - item[0]) < 55 for item in kept):
+            continue
+        kept.append((apex_m, target, entry))
+    kept.sort(key=lambda row: row[0])
     return [_cue_at(number, apex_m, target, entry, length, decel) for number, (apex_m, target, entry) in enumerate(kept, start=1)]
 
 
-def _steer_apexes(usable) -> list[tuple[float, float, float]]:
-    """Corners from the wheel and the speed drop, when x/z has no shape."""
+def _steer_apexes(usable, lat_limit: float) -> list[tuple[float, float, float]]:
+    """Corners from the wheel and yaw, when the position trace has no bend."""
     found: list[tuple[float, float, float]] = []
     index = 0
     count = len(usable)
@@ -1310,9 +1391,14 @@ def _steer_apexes(usable) -> list[tuple[float, float, float]]:
                 break
             index += 1
         drop = entry - slowest.speed_mps
-        if peak_steer >= 0.22 and drop >= 6.0 and entry > 18.0:
-            lat_limit = CLASS_G["gt3"][1] * 9.81
-            target = grip_speed(slowest.speed_mps, getattr(slowest, "yaw_rate", 0.0) or 0.0, 0.0, lat_limit)
+        slip = abs(getattr(slowest, "rear_slip", 0.0) or 0.0)
+        if peak_steer >= 0.22 and drop >= 6.0 and entry > 18.0 and slip < 4.5:
+            yaw = abs(getattr(slowest, "yaw_rate", 0.0) or 0.0)
+            if yaw > 0.12 and slowest.speed_mps > 12.0:
+                target = max(8.0, math.sqrt(lat_limit * slowest.speed_mps / yaw))
+            else:
+                # No position and no yaw: the only evidence is the speed he held.
+                target = max(8.0, slowest.speed_mps)
             found.append((slowest.lap_dist_m, target, entry))
         index += 1
     return found
@@ -1328,33 +1414,31 @@ def reactive_point(
     yaw_rate: float,
     lat_g: float,
     brake: float = 0.0,
+    lat_limit_g: float = CLASS_G["gt3"][1],
 ) -> CuePoint | None:
-    """A brake point just ahead when the wheel is turning and nothing is mapped.
+    """A brake point just ahead when curvature is building and nothing is mapped.
 
-    Lap 1 has no corner behind the car yet. The cue uses the live steering
-    angle (and yaw, when the rear is already rotating) so a fast turn still
-    says BRAKE.
+    Lap 1 has no corner behind the car yet. Yaw is the curvature. Steering
+    stands in until the car rotates. The word is BRAKE only when this speed
+    is already over the limit that curvature can hold.
     """
+    del lat_g, brake
     if length_m <= 100 or speed_mps < 18.0:
         return None
     lock = abs(steer)
     previous = 0.0 if previous_steer is None else abs(previous_steer)
     turning = lock >= 0.18 and (lock >= 0.28 or lock >= previous + 0.03)
-    yawing = abs(yaw_rate) > 0.45 and abs(lat_g) > 0.7
-    # No pedal-echo and no "tires are loaded" trigger. A corner is a bend
-    # in the line, or a yaw rate. Whether to brake is speed versus that bend.
-    del brake
+    yawing = abs(yaw_rate) > 0.12 and speed_mps > 18.0
     if not turning and not yawing:
         return None
-    if abs(yaw_rate) > 0.2 and speed_mps > 8.0:
-        radius = speed_mps / abs(yaw_rate)
+    lat_cap = max(0.8, lat_limit_g) * 9.81
+    if abs(yaw_rate) > 0.12 and speed_mps > 12.0:
+        target = math.sqrt(lat_cap * speed_mps / abs(yaw_rate))
+    elif turning:
+        target = math.sqrt(lat_cap * (14.0 / max(lock, 0.18)))
     else:
-        radius = 12.0 / max(lock, 0.18)
-    lat_cap = CLASS_G["gt3"][1] * 9.81
-    target = math.sqrt(max(144.0, lat_cap * max(radius, 8.0)))
-    target = max(12.0, min(target, speed_mps * 0.9))
-    if abs(yaw_rate) > 0.15 and speed_mps > 8.0:
-        target = min(target, grip_speed(speed_mps, yaw_rate, 0.0, lat_cap))
+        return None
+    target = max(8.0, target)
     if speed_mps < target + 3.0:
         return None
     decel = CLASS_G["gt3"][0] * 9.81 * BEGINNER_DECEL
@@ -1385,9 +1469,11 @@ def _cover_unmapped(
     yaw_rate: float,
     lat_g: float,
     brake: float = 0.0,
+    allow_live: bool = True,
+    lat_limit_g: float = CLASS_G["gt3"][1],
 ) -> list[CuePoint]:
     """Keep a mapped corner. Add a live one only when nothing is coming up."""
-    if length_m <= 100:
+    if length_m <= 100 or not allow_live:
         return points
     if points:
         _point, _to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
@@ -1404,6 +1490,7 @@ def _cover_unmapped(
         yaw_rate=yaw_rate,
         lat_g=lat_g,
         brake=brake,
+        lat_limit_g=lat_limit_g,
     )
     if live is None:
         return points
@@ -1411,13 +1498,14 @@ def _cover_unmapped(
 
 
 def merge_cues(existing: list[CuePoint], fresh: list[CuePoint]) -> list[CuePoint]:
-    """One corner per apex. A later, slower grip speed replaces the carried speed."""
+    """One corner per apex. A later, tighter safe speed replaces the earlier one."""
     merged = list(existing)
     for point in fresh:
-        match = next((kept for kept in merged if abs(point.apex_m - kept.apex_m) < 45), None)
+        match = next((kept for kept in merged if abs(point.apex_m - kept.apex_m) < 55), None)
         if match is None:
             merged.append(point)
             continue
+        # The first chord of a bend is the mild one. Keep the tighter apex.
         if point.target_mps < match.target_mps - 2.0:
             merged = [item for item in merged if item is not match]
             merged.append(replace(point, name=match.name))
@@ -1463,24 +1551,28 @@ def cues_from_rows(rows: list) -> list[CuePoint]:
 
 
 def refresh_cues(session, sample) -> list[CuePoint]:
-    """Corners for this frame. Reference first, then the path, then last session."""
-    if getattr(session, "corners", None):
-        return points_from_corners(session.corners)
+    """Corners for the card, from the driven line.
+
+    A finished lap still fills ``session.corners`` for the spoken review.
+    Those corners are "how slow he went", so they only drive the card when
+    nothing has been measured from the position trace yet.
+    """
     base = list(getattr(session, "_persistent_cues", []) or [])
-    if sample is None:
-        return base
-    samples = getattr(getattr(session, "builder", None), "samples", []) or []
-    count = len(samples)
-    if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
-        session._hud_count = count
-        session._hud_scanned = True
-        fresh = estimate_cues(samples, getattr(sample, "car", ""))
-        if fresh:
-            merged = merge_cues(base, fresh)
-            session._persistent_cues = merged
-            if [item.apex_m for item in merged] != [item.apex_m for item in base]:
-                session._cues_dirty = True
-            base = merged
+    if sample is not None:
+        samples = getattr(getattr(session, "builder", None), "samples", []) or []
+        count = len(samples)
+        if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
+            session._hud_count = count
+            session._hud_scanned = True
+            fresh = estimate_cues(samples, getattr(sample, "car", ""))
+            if fresh:
+                merged = merge_cues(base, fresh)
+                session._persistent_cues = merged
+                if [item.apex_m for item in merged] != [item.apex_m for item in base]:
+                    session._cues_dirty = True
+                base = merged
+    if not base and getattr(session, "corners", None):
+        base = points_from_corners(session.corners)
     session._hud_points = base
     return base
 
