@@ -200,6 +200,7 @@ def pedal_target(
     aggression: float,
     lat_limit_g: float,
     decel_g: float,
+    yaw_rate: float = 0.0,
 ) -> Pedal:
     share = max(0.5, min(1.0, aggression))
     lat_limit = max(0.8, lat_limit_g) * 9.81
@@ -211,17 +212,21 @@ def pedal_target(
     if brake >= BRAKE_IN_USE:
         long_left = max(0.0, long_left - brake * long_max)
 
-    demand, distance, safe = _binding(speed_mps, dist_m, length_m, curve, lat_limit, share, long_max)
+    demand, distance, safe = _binding(
+        speed_mps, dist_m, length_m, curve, lat_limit, share, long_max, yaw_rate=yaw_rate,
+    )
     above = safe > 0.0 and speed_mps > safe + 1.0
     real = demand >= MIN_DECEL and above and speed_mps > safe + MIN_GAP_MPS
 
     if off_track or slip > 6.0:
         signed, kind = 0.0, "slide"
-    elif slip > 3.5:
-        signed, kind = 0.0, "steady-slide"
     elif real:
+        # Over the curve, including the yaw radius, while the rear is still
+        # holding. A mild slip does not hide that brake.
         signed = -min(1.0, demand / max(long_left, 1.0))
         kind = "brake"
+    elif slip > 3.5:
+        signed, kind = 0.0, "steady-slide"
     elif brake >= BRAKE_IN_USE:
         signed, kind = 0.0, "coast"
     elif long_left < 0.30 * long_max:
@@ -233,32 +238,37 @@ def pedal_target(
     return Pedal(signed, word, reason, above, real, distance, safe)
 
 
-def _binding(speed, dist, length, curve, lat_limit, share, long_max):
-    """Strongest deceleration the road ahead still requires, and where."""
-    if curve is None or speed < 8.0 or length <= 0:
+def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0):
+    """Strongest deceleration the road ahead still requires, and where.
+
+    Live yaw is one more sample of the same curve, at the radius the car is
+    on now. It is not stored, and it is not a second brake rule.
+    """
+    if speed < 8.0 or length <= 0:
         return 0.0, 0.0, 0.0
+    step = curve.bin_m if curve is not None else BIN_M
     look = min(450.0, (speed * speed) / max(4.0, long_max) + 60.0)
     best_a = 0.0
     best_d = 0.0
     best_v = 0.0
-    step = curve.bin_m
-    # The bin under the car counts. On the first lap the corner is only known
-    # once he has driven into it; that is still a brake, not a memory of it.
-    here = None
-    here_d = step
-    for back in (0.0, step):
-        if dist - back < 0:
-            continue
-        candidate = curve.v_safe(dist - back, lat_limit, share)
-        if candidate is not None and (here is None or candidate < here):
-            here = candidate
-            here_d = max(step, back if back else step)
-    if here is not None and speed > here + MIN_GAP_MPS:
-        best_a = (speed * speed - here * here) / (2.0 * here_d)
-        best_d = here_d
-        best_v = here
+    # Only the bin under the car. A bin already behind him is the corner he
+    # has left; treating it as 10 m ahead made BRAKE flicker back to FULL.
+    if curve is not None:
+        here = curve.v_safe(dist, lat_limit, share)
+        if here is not None and speed > here + MIN_GAP_MPS:
+            best_a = (speed * speed - here * here) / (2.0 * step)
+            best_d = step
+            best_v = here
+    live = _yaw_speed(speed, yaw_rate, lat_limit, share)
+    if live is not None and speed > live + MIN_GAP_MPS:
+        ahead = max(18.0, min(40.0, speed * 0.45))
+        needed = (speed * speed - live * live) / (2.0 * ahead)
+        if needed > best_a:
+            best_a = needed
+            best_d = ahead
+            best_v = live
     travelled = step
-    while travelled <= look:
+    while curve is not None and travelled <= look:
         safe = curve.v_safe((dist + travelled) % length, lat_limit, share)
         if safe is not None and speed > safe + MIN_GAP_MPS:
             needed = (speed * speed - safe * safe) / (2.0 * travelled)
@@ -268,6 +278,22 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max):
                 best_v = safe
         travelled += step
     return best_a, best_d, best_v
+
+
+def _yaw_speed(speed: float, yaw_rate: float, lat_limit: float, share: float) -> float | None:
+    """Safe speed of the radius the car is rotating on, or nothing on a straight.
+
+    A fast kink he is only a few km/h over does not qualify: the same gap the
+    learned curve uses, and only once the yaw is a real bend.
+    """
+    # Under 35 m/s a small yaw is a hairpin he is already in, not the
+    # fast kink a first sighting has to warn for. Those stay on the curve.
+    if speed < 35.0 or abs(yaw_rate) < 0.22:
+        return None
+    kappa = abs(yaw_rate) / speed
+    if not (KAPPA_MIN < kappa < KAPPA_MAX):
+        return None
+    return math.sqrt(max(lat_limit, 0.1) / kappa) * math.sqrt(max(0.5, min(1.0, share)))
 
 
 def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -> tuple[str, str]:
@@ -309,7 +335,8 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     shown = getattr(latch, "plan_pedal", None)
     sliding = raw.word == "EASE" or raw.reason == "slide"
     shown_sliding = isinstance(shown, Pedal) and (shown.word == "EASE" or shown.reason == "slide")
-    if sliding and not shown_sliding:
+    braking_now = isinstance(shown, Pedal) and shown.signed <= -0.05
+    if sliding and not shown_sliding and not braking_now:
         latch.plan_pedal = raw
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
@@ -321,13 +348,15 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         latch.plan_pending_t = None
         return latch.plan_pedal
     if shown_sliding and not sliding:
-        # Leave the slide only after it has actually stopped.
+        # Throttle waits out the slip. A brake that stays for a tenth replaces it,
+        # so one loose sample cannot hide the corner and cannot flicker with it.
+        wait = HYSTERESIS_S if raw.signed <= -0.05 else 0.40
         pending = getattr(latch, "plan_pending_signed", None)
-        if pending is None:
+        if pending is None or (raw.signed <= -0.05) != (pending <= -0.05):
             latch.plan_pending_signed = raw.signed
             latch.plan_pending_t = now_t
             return shown
-        if now_t - (latch.plan_pending_t or now_t) < 0.40:
+        if now_t - (latch.plan_pending_t or now_t) < wait:
             return shown
         latch.plan_pedal = raw
         latch.plan_pending_signed = None
@@ -349,17 +378,26 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         latch.plan_pedal = updated
         return updated
     pending = getattr(latch, "plan_pending_signed", None)
-    if pending is None or abs(raw.signed - pending) >= HYSTERESIS:
+    same_brake = pending is not None and raw.signed <= -0.05 and pending <= -0.05
+    if pending is None or (not same_brake and abs(raw.signed - pending) >= HYSTERESIS):
         latch.plan_pending_signed = raw.signed
         latch.plan_pending_t = now_t
         return shown
     started = getattr(latch, "plan_pending_t", None)
     if started is not None and now_t - started >= HYSTERESIS_S:
-        latch.plan_pedal = raw
+        chosen = _leaving_brake(shown, raw)
+        latch.plan_pedal = chosen
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
-        return raw
+        return chosen
     return shown
+
+
+def _leaving_brake(shown, raw: Pedal) -> Pedal:
+    """READY is only the way into a stop. Leaving BRAKE does not walk back through it."""
+    if isinstance(shown, Pedal) and shown.word in ("BRAKE", "LIFT") and raw.word == "READY":
+        return Pedal(raw.signed, "LIFT", "", raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+    return raw
 
 
 def _kind(pedal: Pedal) -> str:

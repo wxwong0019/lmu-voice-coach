@@ -179,3 +179,29 @@ def test_the_sweeper_is_not_a_brake_and_the_kink_is_not_ready():
         if state and 2180 <= sample.lap_dist_m <= 2320 and state.headline == "READY":
             ready += 1
     assert ready == 0
+
+
+def test_live_yaw_is_a_curve_input_on_a_first_sighting():
+    """A bend he has never driven still brakes once the yaw radius is too fast.
+
+    The same input stays quiet on a sweeper he is under, and on the fast kink
+    whose radius still holds the speed he is carrying.
+    """
+    from lmu_voice_coach.plan import pedal_target
+
+    common = dict(
+        dist_m=2800.0, length_m=4536.0, curve=None, brake=0.0, lat_g=1.1,
+        slip=1.0, off_track=False, aggression=0.85, lat_limit_g=1.55, decel_g=1.65,
+    )
+    # 210 km/h on a 120 m radius. That is the 2839 m kink, pedal still up.
+    over = pedal_target(speed_mps=58.0, yaw_rate=58.0 / 120.0, **common)
+    assert over.word in ("BRAKE", "LIFT", "READY")
+    assert over.signed < 0
+    # Sweeper: 180 km/h, yaw 0.10. The radius still holds it.
+    sweeper = pedal_target(speed_mps=50.0, yaw_rate=0.10, lat_g=1.0, **{k: v for k, v in common.items() if k != "lat_g"})
+    assert sweeper.word != "BRAKE"
+    assert sweeper.signed >= 0
+    # 160 km/h on a 155 m radius. He is not over it.
+    kink = pedal_target(speed_mps=44.5, yaw_rate=44.5 / 155.0, lat_g=1.0, **{k: v for k, v in common.items() if k != "lat_g"})
+    assert kink.word != "READY"
+    assert kink.word != "BRAKE"
