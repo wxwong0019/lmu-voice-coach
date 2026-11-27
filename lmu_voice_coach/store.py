@@ -104,6 +104,9 @@ class Store:
             "overlay_placed",
             "record_session",
             "mark_hotkey",
+            "wheel_id",
+            "wheel_name",
+            "wheel_button",
         ):
             if name in raw:
                 setattr(settings, name, raw[name])
@@ -128,6 +131,12 @@ class Store:
         if not isinstance(settings.record_session, bool):
             settings.record_session = False
         settings.mark_hotkey = normalise_hotkey(getattr(settings, "mark_hotkey", "F9") or "F9")
+        settings.wheel_id = str(getattr(settings, "wheel_id", "") or "")
+        settings.wheel_name = str(getattr(settings, "wheel_name", "") or "")
+        try:
+            settings.wheel_button = int(getattr(settings, "wheel_button", -1))
+        except (TypeError, ValueError):
+            settings.wheel_button = -1
         settings.overlay_x = clamp_position(settings.overlay_x, 80)
         settings.overlay_y = clamp_position(settings.overlay_y, 80)
         settings.overlay_scale = clamp_scale(settings.overlay_scale)
@@ -161,6 +170,9 @@ class Store:
                 "overlay_placed": bool(settings.overlay_placed),
                 "record_session": bool(getattr(settings, "record_session", False)),
                 "mark_hotkey": getattr(settings, "mark_hotkey", "F9"),
+                "wheel_id": getattr(settings, "wheel_id", "") or "",
+                "wheel_name": getattr(settings, "wheel_name", "") or "",
+                "wheel_button": int(getattr(settings, "wheel_button", -1)),
             },
         )
 

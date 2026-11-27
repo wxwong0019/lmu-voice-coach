@@ -82,6 +82,10 @@ class Engine:
         from .record import SessionRecorder
 
         self.recorder = SessionRecorder(store.root)
+        from .markers import WheelBinder
+
+        self.wheel = WheelBinder()
+        self.wheel.configure(settings.wheel_id, settings.wheel_name, settings.wheel_button)
         self.session_dir = store.sessions / time.strftime("%Y%m%d_%H%M%S")
 
     def start(self) -> None:
@@ -224,6 +228,7 @@ class Engine:
         if completed != self._saved_laps:
             self._saved_laps = completed
             self._flush_summary()
+        self._poll_wheel()
 
     def _prime_reference(self, reference) -> bool:
         if not reference:
@@ -318,8 +323,48 @@ class Engine:
             if getattr(self.settings, "record_session", False) and not self.recorder.active and sample is not None:
                 self.recorder.open(sample.track, sample.car)
             self.recorder.mark(sample, "issue")
+            self.session._mark_until = time.monotonic() + 0.8
         where = "no sample yet" if sample is None else f"{sample.lap_dist_m:.0f} m"
         self._log(f"mark issue {where}")
+        self._marker_beep()
+
+    def _marker_beep(self) -> None:
+        def play() -> None:
+            try:
+                import winsound
+
+                winsound.Beep(988, 90)
+            except Exception:
+                return
+
+        threading.Thread(target=play, name="lmu-mark-beep", daemon=True).start()
+
+    def arm_wheel_capture(self) -> None:
+        from .markers import poll_wheel_buttons
+
+        self.wheel.arm(time.monotonic(), poll_wheel_buttons())
+
+    def clear_wheel_button(self) -> None:
+        self.wheel.configure("", "", -1)
+        self.settings.wheel_id = ""
+        self.settings.wheel_name = ""
+        self.settings.wheel_button = -1
+        self.store.save_settings(self.settings)
+
+    def _poll_wheel(self) -> None:
+        from .markers import poll_wheel_buttons
+
+        try:
+            downs = poll_wheel_buttons()
+        except Exception:
+            return
+        status = self.wheel.note(downs, time.monotonic(), self.mark_issue)
+        if status and self.wheel.button >= 0 and not self.wheel.capturing(time.monotonic()):
+            self.settings.wheel_id = self.wheel.device_id
+            self.settings.wheel_name = self.wheel.name
+            self.settings.wheel_button = self.wheel.button
+            self.store.save_settings(self.settings)
+            self._log(f"wheel button bound {self.wheel.label()}")
 
     def set_recording(self, enabled: bool) -> None:
         self.settings.record_session = bool(enabled)

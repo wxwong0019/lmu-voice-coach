@@ -8,7 +8,8 @@ signature has not changed.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 
 from .models import Settings, display_speed
 from .trace import LapTrace, forward_m, signed_delta_m
@@ -378,6 +379,8 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
             and abs(sample.lateral_m) > sample.track_edge_m + 0.5
         ),
     )
+    if time.monotonic() < float(getattr(session, "_mark_until", 0) or 0):
+        state = replace(state, headline="MARKED", hint="", accent="amber", next_line="")
     hud_fields = dict(
         speed_mps=speed,
         lap_dist_m=dist,

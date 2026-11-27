@@ -108,6 +108,9 @@ class Settings:
     overlay_placed: bool = False
     record_session: bool = False
     mark_hotkey: str = "F9"
+    wheel_id: str = ""
+    wheel_name: str = ""
+    wheel_button: int = -1
 
     def speak_loss_threshold(self) -> float:
         if self.verbosity == "quiet":

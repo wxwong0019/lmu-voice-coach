@@ -12,6 +12,7 @@ from .log import open_folder
 from .maps import normalise
 from .models import display_speed
 from .overlay import HOTKEYS, clamp_opacity, clamp_position, clamp_scale, normalise_hotkey
+from .markers import GlobalKeyWatcher
 from .overlay_window import GlobalHotkey, OverlayWindow
 from .speech import make_speaker
 from .store import Store
@@ -46,7 +47,7 @@ class CoachApp:
             on_scale=self._overlay_scaled,
         )
         self.hotkey = GlobalHotkey(self.root, self._on_hotkey, 1)
-        self.mark_hotkey = GlobalHotkey(self.root, self._on_mark, 2)
+        self.mark_hotkey = GlobalKeyWatcher(self._on_mark)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.mark_hotkey.start(self.engine.settings.mark_hotkey)
         self._ui_ready = True
@@ -205,6 +206,14 @@ class CoachApp:
         self.mark_box = ttk.Combobox(glass, textvariable=self.mark_var, values=HOTKEYS, width=5, state="readonly")
         self.mark_box.grid(row=5, column=2, sticky="w")
         self.mark_box.bind("<<ComboboxSelected>>", lambda _e: self._apply_settings())
+        tk.Button(
+            glass, text="Bind wheel button", command=self._bind_wheel, bg=PANEL, fg=TEXT, relief="flat", padx=8,
+        ).grid(row=6, column=0, sticky="w", pady=(4, 0))
+        self.wheel_label = tk.Label(glass, text=self.engine.wheel.label(), bg=BG, fg=TEXT, font=("Segoe UI", 9))
+        self.wheel_label.grid(row=6, column=1, sticky="w", pady=(4, 0))
+        tk.Button(
+            glass, text="Clear", command=self._clear_wheel, bg=PANEL, fg=TEXT, relief="flat", padx=8,
+        ).grid(row=6, column=2, sticky="w", pady=(4, 0))
         self.overlay_move = tk.BooleanVar(value=False)
         tk.Checkbutton(
             glass, text="Move overlay", variable=self.overlay_move, command=self._sync_overlay,
@@ -352,12 +361,26 @@ class CoachApp:
         open_folder(recordings_dir(self.engine.store.root))
 
     def _on_mark(self) -> None:
-        now = time.monotonic()
-        if now - getattr(self, "_mark_at", 0.0) < 0.35:
-            return
-        self._mark_at = now
         self.engine.mark_issue()
-        self.status.configure(text="Marked an issue in the recording and the log")
+        try:
+            self.status.configure(text="Marked an issue in the recording and the log")
+        except tk.TclError:
+            return
+
+    def _bind_wheel(self) -> None:
+        self.engine.arm_wheel_capture()
+        self.wheel_label.configure(text="Press a wheel button…")
+        self._watch_wheel()
+
+    def _watch_wheel(self) -> None:
+        if self.engine.wheel.capturing(time.monotonic()):
+            self.root.after(200, self._watch_wheel)
+            return
+        self.wheel_label.configure(text=self.engine.wheel.label())
+
+    def _clear_wheel(self) -> None:
+        self.engine.clear_wheel_button()
+        self.wheel_label.configure(text="No wheel button")
 
     def _show_diagnostics(self, text: str) -> None:
         if text == self._diag_shown:
