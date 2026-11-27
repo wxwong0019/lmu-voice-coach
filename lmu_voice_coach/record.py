@@ -1,0 +1,287 @@
+"""Session recordings and the headless replay harness.
+
+A recording is gzip JSONL. The first line is a header. Later lines are one
+parsed telemetry and scoring sample, a cue change, or an issue marker.
+Parsed fields stay small enough that ten laps fit well under 20 MB.
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import __version__
+from .models import Sample
+
+
+def recordings_dir(root: Path) -> Path:
+    folder = Path(root) / "recordings"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _safe(text: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in (text or "").strip())
+    cleaned = cleaned.strip("_")
+    return (cleaned or "unknown")[:40]
+
+
+class SessionRecorder:
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.path: Path | None = None
+        self._gz: gzip.GzipFile | None = None
+        self._file = None
+        self._phase = ""
+        self._bytes = 0
+
+    @property
+    def active(self) -> bool:
+        return self._gz is not None
+
+    def open(self, track: str, car: str) -> Path:
+        self.close()
+        folder = recordings_dir(self.root)
+        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1_000_000:06d}"
+        self.path = folder / f"{_safe(track)}_{_safe(car)}_{stamp}.lmurec"
+        self._file = self.path.open("wb")
+        self._gz = gzip.GzipFile(fileobj=self._file, mode="wb", compresslevel=6, mtime=0)
+        self._phase = ""
+        self._write({"kind": "header", "version": __version__, "track": track, "car": car, "hz": 33})
+        return self.path
+
+    def note_cues(self, rows: list[dict]) -> None:
+        if self._gz is None or not rows:
+            return
+        self._write({"kind": "cues", "rows": rows})
+
+    def close(self) -> None:
+        if self._gz is not None:
+            self._gz.close()
+            self._gz = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def write_sample(self, sample: Sample, phase: str = "", headline: str = "") -> None:
+        if self._gz is None:
+            self.open(sample.track, sample.car)
+        assert self._gz is not None
+        self._write(
+            {
+                "kind": "sample",
+                "t": round(sample.t, 3),
+                "dist": round(sample.lap_dist_m, 2),
+                "len": round(sample.track_length_m, 1),
+                "v": round(sample.speed_mps, 2),
+                "thr": round(sample.throttle, 3),
+                "brk": round(sample.brake, 3),
+                "stw": round(sample.steering, 3),
+                "gear": sample.gear,
+                "rpm": round(sample.rpm, 0),
+                "lap": sample.lap_number,
+                "sec": sample.sector,
+                "pit": int(sample.in_pits),
+                "last": round(sample.last_lap_time_s, 3),
+                "best": round(sample.best_lap_time_s, 3),
+                "inv": int(sample.lap_invalid),
+                "track": sample.track,
+                "car": sample.car,
+                "x": round(sample.x, 2),
+                "y": round(sample.y, 2),
+                "z": round(sample.z, 2),
+                "lat": round(sample.lateral_m, 2),
+                "edge": round(sample.track_edge_m, 2),
+                "fs": round(sample.front_slip, 2),
+                "rs": round(sample.rear_slip, 2),
+                "yaw": round(sample.yaw_rate, 3),
+                "gg": round(sample.lat_g, 3),
+                "abs": int(sample.abs_active),
+                "phase": phase,
+                "head": headline,
+            }
+        )
+        if phase and phase != self._phase:
+            self._phase = phase
+            self._write({"kind": "cue", "t": round(sample.t, 3), "dist": round(sample.lap_dist_m, 2), "phase": phase, "head": headline})
+
+    def mark(self, sample: Sample | None, note: str = "issue") -> None:
+        if self._gz is None:
+            return
+        dist = 0.0 if sample is None else sample.lap_dist_m
+        stamp = 0.0 if sample is None else sample.t
+        self._write({"kind": "mark", "t": round(stamp, 3), "dist": round(dist, 2), "note": note})
+
+    def _write(self, row: dict) -> None:
+        assert self._gz is not None
+        line = json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
+        self._gz.write(line)
+        self._bytes += len(line)
+
+
+def load_recording(path: Path) -> tuple[list[Sample], list[dict], dict]:
+    header: dict = {}
+    samples: list[Sample] = []
+    marks: list[dict] = []
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            kind = row.get("kind")
+            if kind == "header":
+                header = row
+            elif kind == "sample":
+                samples.append(_sample_from_row(row))
+            elif kind == "cues":
+                header["cues"] = row.get("rows") or []
+            elif kind == "mark":
+                marks.append(row)
+    return samples, marks, header
+
+
+def _sample_from_row(row: dict) -> Sample:
+    return Sample(
+        t=float(row.get("t") or 0.0),
+        lap_dist_m=float(row.get("dist") or 0.0),
+        track_length_m=float(row.get("len") or 0.0),
+        speed_mps=float(row.get("v") or 0.0),
+        throttle=float(row.get("thr") or 0.0),
+        brake=float(row.get("brk") or 0.0),
+        steering=float(row.get("stw") or 0.0),
+        gear=int(row.get("gear") or 0),
+        rpm=float(row.get("rpm") or 0.0),
+        lap_number=int(row.get("lap") or 0),
+        sector=int(row.get("sec") or 0),
+        in_pits=bool(row.get("pit")),
+        last_lap_time_s=float(row.get("last") or 0.0),
+        best_lap_time_s=float(row.get("best") or 0.0),
+        lap_invalid=bool(row.get("inv")),
+        track=str(row.get("track") or ""),
+        car=str(row.get("car") or ""),
+        x=float(row.get("x") or 0.0),
+        y=float(row.get("y") or 0.0),
+        z=float(row.get("z") or 0.0),
+        lateral_m=float(row.get("lat") or 0.0),
+        track_edge_m=float(row.get("edge") or 0.0),
+        front_slip=float(row.get("fs") or 0.0),
+        rear_slip=float(row.get("rs") or 0.0),
+        yaw_rate=float(row.get("yaw") or 0.0),
+        lat_g=float(row.get("gg") or 0.0),
+        abs_active=bool(row.get("abs")),
+    )
+
+
+@dataclass
+class ReplaySummary:
+    samples: int = 0
+    cues: list[tuple[float, str, str]] = field(default_factory=list)
+    brake_leads_s: list[float] = field(default_factory=list)
+    stuck_ready_s: list[float] = field(default_factory=list)
+    throttle_during_slide: int = 0
+    marks: int = 0
+
+    def text(self) -> str:
+        if self.brake_leads_s:
+            average = sum(self.brake_leads_s) / len(self.brake_leads_s)
+            lead = f"{len(self.brake_leads_s)} brake cues, mean lead {average:.2f}s before the pedal"
+        else:
+            lead = "no brake cue before a pedal application"
+        stuck = "none" if not self.stuck_ready_s else ", ".join(f"{item:.1f}s" for item in self.stuck_ready_s)
+        return (
+            f"samples {self.samples}; {lead}; "
+            f"GET READY stuck {stuck}; "
+            f"throttle cues during a slide {self.throttle_during_slide}; "
+            f"issue marks {self.marks}"
+        )
+
+
+def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
+    """Run the coach on a recording and write the cue timeline."""
+    from .coach import CoachSession
+    from .hud import hud_state, refresh_cues
+    from .models import Settings
+
+    from .hud import cues_from_rows
+
+    samples, marks, header = load_recording(path)
+    session = CoachSession(settings=Settings(voice_calls=True, voice_beeps=False))
+    learned = cues_from_rows(header.get("cues") or [])
+    if learned:
+        session._persistent_cues = learned
+    summary = ReplaySummary(samples=len(samples), marks=len(marks))
+    rows: list[dict] = []
+    ready_started: float | None = None
+    brake_t: float | None = None
+    for sample in samples:
+        spoken = session.feed(sample)
+        points = refresh_cues(session, sample)
+        state = hud_state(
+            speed_mps=sample.speed_mps,
+            lap_dist_m=sample.lap_dist_m,
+            length_m=sample.track_length_m,
+            brake=sample.brake,
+            points=points,
+            throttle=sample.throttle,
+            steer=sample.steering,
+            yaw_rate=sample.yaw_rate,
+            rear_slip=sample.rear_slip,
+            lat_g=sample.lat_g,
+            now_t=sample.t,
+            latch=getattr(session, "_cue_latch", None),
+            in_pits=sample.in_pits,
+            gear=sample.gear,
+            off_track=sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.5,
+        )
+        if state.phase == "ready":
+            if ready_started is None:
+                ready_started = sample.t
+        else:
+            if ready_started is not None and sample.t - ready_started > 3.0:
+                summary.stuck_ready_s.append(sample.t - ready_started)
+            ready_started = None
+        if state.phase == "brake" and brake_t is None:
+            brake_t = sample.t
+        if brake_t is not None and sample.brake >= 0.2:
+            summary.brake_leads_s.append(sample.t - brake_t)
+            brake_t = None
+        if state.phase == "throttle" and sample.rear_slip > 4.0:
+            summary.throttle_during_slide += 1
+        cue_text = spoken[-1].text if spoken else ""
+        if cue_text:
+            summary.cues.append((sample.t, state.phase, cue_text))
+        rows.append(
+            {
+                "t": f"{sample.t:.3f}",
+                "lap_dist_m": f"{sample.lap_dist_m:.1f}",
+                "speed_mps": f"{sample.speed_mps:.2f}",
+                "phase": state.phase,
+                "headline": state.headline,
+                "brake": f"{sample.brake:.2f}",
+                "throttle": f"{sample.throttle:.2f}",
+                "steer": f"{sample.steering:.2f}",
+                "rear_slip": f"{sample.rear_slip:.2f}",
+                "cue": cue_text,
+            }
+        )
+    if ready_started is not None and samples and samples[-1].t - ready_started > 3.0:
+        summary.stuck_ready_s.append(samples[-1].t - ready_started)
+    target = csv_path or path.with_suffix(".cues.csv")
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else ["t"])
+        writer.writeheader()
+        writer.writerows(rows)
+    target.with_suffix(".summary.txt").write_text(summary.text() + "\n", encoding="utf-8")
+    return summary
+
+
+def replay_directory(folder: Path) -> list[tuple[Path, ReplaySummary]]:
+    found = []
+    for path in sorted(Path(folder).glob("*.lmurec")):
+        found.append((path, replay_recording(path)))
+    return found

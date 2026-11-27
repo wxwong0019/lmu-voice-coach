@@ -45,8 +45,10 @@ class CoachApp:
             on_move=self._overlay_moved,
             on_scale=self._overlay_scaled,
         )
-        self.hotkey = GlobalHotkey(self.root, self._on_hotkey)
+        self.hotkey = GlobalHotkey(self.root, self._on_hotkey, 1)
+        self.mark_hotkey = GlobalHotkey(self.root, self._on_mark, 2)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.mark_hotkey.start(self.engine.settings.mark_hotkey)
         self._ui_ready = True
         self.hotkey.start(self.engine.settings.overlay_hotkey)
         self._sync_overlay()
@@ -106,6 +108,7 @@ class CoachApp:
         tk.Button(buttons, text="Beginner demo", command=lambda: self.engine.play_demo("beginner", 8), bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
         tk.Button(buttons, text="Test voice", command=self._test_voice, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left")
         tk.Button(buttons, text="Open log folder", command=self._open_log, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
+        tk.Button(buttons, text="Open recordings folder", command=self._open_recordings, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left")
         tk.Button(buttons, text="Import reference lap", command=self._import_lap, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left", padx=6)
         tk.Button(buttons, text="Export my best", command=self._export_lap, bg=PANEL, fg=TEXT, relief="flat", padx=8).pack(side="left")
 
@@ -192,6 +195,16 @@ class CoachApp:
             glass, text="3-2-1 beeps", variable=self.voice_beeps, command=self._apply_settings,
             bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
         ).grid(row=4, column=1, sticky="w")
+        self.record_on = tk.BooleanVar(value=bool(self.engine.settings.record_session))
+        tk.Checkbutton(
+            glass, text="Record session", variable=self.record_on, command=self._apply_settings,
+            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+        ).grid(row=5, column=0, sticky="w")
+        tk.Label(glass, text="Mark issue", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=5, column=1, sticky="e")
+        self.mark_var = tk.StringVar(value=self.engine.settings.mark_hotkey)
+        self.mark_box = ttk.Combobox(glass, textvariable=self.mark_var, values=HOTKEYS, width=5, state="readonly")
+        self.mark_box.grid(row=5, column=2, sticky="w")
+        self.mark_box.bind("<<ComboboxSelected>>", lambda _e: self._apply_settings())
         self.overlay_move = tk.BooleanVar(value=False)
         tk.Checkbutton(
             glass, text="Move overlay", variable=self.overlay_move, command=self._sync_overlay,
@@ -249,6 +262,10 @@ class CoachApp:
         settings.overlay_hotkey = normalise_hotkey(self.hotkey_var.get())
         self.overlay_check.configure(text=f"Track overlay ({settings.overlay_hotkey})")
         self.hotkey.rebind(settings.overlay_hotkey)
+        settings.record_session = bool(self.record_on.get())
+        settings.mark_hotkey = normalise_hotkey(self.mark_var.get() or "F9")
+        self.engine.set_recording(settings.record_session)
+        self.mark_hotkey.rebind(settings.mark_hotkey)
         self._sync_overlay()
         self.engine.speaker.set_rate(settings.rate)
         self.engine.speaker.set_volume(settings.volume)
@@ -329,6 +346,19 @@ class CoachApp:
     def _open_log(self) -> None:
         open_folder(self.engine.store.root)
 
+    def _open_recordings(self) -> None:
+        from .record import recordings_dir
+
+        open_folder(recordings_dir(self.engine.store.root))
+
+    def _on_mark(self) -> None:
+        now = time.monotonic()
+        if now - getattr(self, "_mark_at", 0.0) < 0.35:
+            return
+        self._mark_at = now
+        self.engine.mark_issue()
+        self.status.configure(text="Marked an issue in the recording and the log")
+
     def _show_diagnostics(self, text: str) -> None:
         if text == self._diag_shown:
             return
@@ -399,6 +429,7 @@ class CoachApp:
 
     def _close(self) -> None:
         self.hotkey.stop()
+        self.mark_hotkey.stop()
         self.overlay_win.close()
         self.engine.stop()
         self.root.destroy()

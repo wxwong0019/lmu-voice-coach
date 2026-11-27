@@ -322,7 +322,7 @@ def _lead_extra(session, points, dist: float, length: float) -> float:
 
 def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
     """Read the session once. Call this from the paint step, not from feed()."""
-    from .hud import _active, estimate_cues, hud_state, learned_max_decel, points_from_corners
+    from .hud import hud_state, learned_max_decel, refresh_cues
 
     last_tip = session.last_tip or ""
     age = None
@@ -332,14 +332,7 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
     speed = 0.0 if sample is None else sample.speed_mps
     dist = 0.0 if sample is None else sample.lap_dist_m
     length = 0.0 if sample is None else sample.track_length_m
-    if session.corners:
-        session._hud_points = points_from_corners(session.corners)
-    elif sample is not None:
-        count = len(session.builder.samples)
-        if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_points", None):
-            session._hud_points = estimate_cues(session.builder.samples, sample.car)
-            session._hud_count = count
-    points = list(getattr(session, "_hud_points", None) or [])
+    points = refresh_cues(session, sample)
     learning = sample is not None and not session.corners and not points
     reference_brake = None
     reference_speed = None
@@ -371,6 +364,15 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         lat_g=0.0 if sample is None else sample.lat_g,
         throttle_delay_m=_throttle_delay(session, points, dist, length),
         force_gentle=_force_gentle(session, points, dist, length),
+        now_t=None if sample is None else sample.t,
+        latch=getattr(session, "_cue_latch", None),
+        in_pits=False if sample is None else sample.in_pits,
+        gear=1 if sample is None else sample.gear,
+        off_track=bool(
+            sample is not None
+            and sample.track_edge_m > 1.0
+            and abs(sample.lateral_m) > sample.track_edge_m + 0.5
+        ),
     )
     hud_fields = dict(
         speed_mps=speed,

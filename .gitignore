@@ -11,3 +11,5 @@ dist/
 venv/
 *.log
 .DS_Store
+tests/recordings/*.cues.csv
+tests/recordings/*.summary.txt

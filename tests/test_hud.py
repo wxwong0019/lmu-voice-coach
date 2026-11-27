@@ -28,7 +28,8 @@ def test_phases_count_down_then_brake_then_throttle():
     assert approach.phase == "ready"
     assert approach.headline == "GET READY"
     assert approach.accent == "amber"
-    assert approach.bar_fill > 0.4
+    assert approach.seconds_to_cue < 2.0
+    assert approach.bar_fill > 0.15
     assert "brake at" in approach.next_line
     flash = hud_state(speed_mps=48, lap_dist_m=498, length_m=4000, brake=0.1, points=[_point()])
     assert flash.phase == "brake"
@@ -148,11 +149,160 @@ def test_a_spin_makes_the_next_throttle_cue_gentler():
     assert "Turn 3" in session._throttle_gentle
 
 
+def test_get_ready_becomes_brake_at_the_brake_point_and_clears_after_a_crash():
+    from lmu_voice_coach.hud import CueLatch
+
+    ready_at = []
+    brake_at = None
+    for dist in range(300, 560):
+        state = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0, points=[_point()])
+        if state.phase == "ready":
+            ready_at.append(dist)
+            assert state.headline == "GET READY"
+            assert state.seconds_to_cue <= 2.05
+        elif state.phase == "brake" and brake_at is None:
+            brake_at = dist
+    assert ready_at
+    assert brake_at is not None
+    assert brake_at == ready_at[-1] + 1
+    for dist in range(brake_at, 560):
+        later = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0.2, points=[_point()])
+        assert later.phase != "ready"
+        assert later.headline != "GET READY"
+
+    latch = CueLatch()
+    armed = hud_state(
+        speed_mps=50, lap_dist_m=float(ready_at[0]), length_m=4000, brake=0, points=[_point()],
+        now_t=10.0, latch=latch,
+    )
+    assert armed.phase == "ready"
+    stalled = hud_state(
+        speed_mps=50, lap_dist_m=float(ready_at[0]), length_m=4000, brake=0, points=[_point()],
+        now_t=13.1, latch=latch,
+    )
+    assert stalled.phase == "brake"
+    assert stalled.headline == "BRAKE"
+
+    latch = CueLatch()
+    hud_state(
+        speed_mps=50, lap_dist_m=float(ready_at[0]), length_m=4000, brake=0, points=[_point()],
+        now_t=2.0, latch=latch,
+    )
+    crashed = hud_state(
+        speed_mps=48, lap_dist_m=float(ready_at[0] + 5), length_m=4000, brake=0, points=[_point()],
+        now_t=2.4, latch=latch, off_track=True, rear_slip=8.0, yaw_rate=1.4,
+    )
+    assert crashed.phase == "cruise"
+    assert crashed.headline != "GET READY"
+    stale = hud_state(
+        speed_mps=40, lap_dist_m=float(ready_at[0] + 8), length_m=4000, brake=0, points=[_point()],
+        now_t=2.8, latch=latch,
+    )
+    assert stale.headline != "GET READY"
+    assert stale.phase != "ready"
+
+
 def test_learning_lap_still_shows_speed():
     state = hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
     assert state.phase == "learning"
     assert state.headline == "learning lap"
     assert state.speed_text == "144"
+
+
+def test_no_reference_still_shows_brake():
+    """A fast turn with no map and no reference still gets a brake cue."""
+    state = hud_state(
+        speed_mps=45, lap_dist_m=800, length_m=4000, brake=0, throttle=0.2,
+        steer=0.42, previous_steer=0.1, points=[], learning=True,
+    )
+    assert state.phase in ("ready", "brake")
+    assert state.headline in ("GET READY", "BRAKE")
+    assert state.phase != "learning"
+    session = CoachSession(settings=Settings(voice_calls=True, voice_beeps=False))
+    heard = session.feed(sample(t=3, lap_dist_m=800, speed_mps=45, throttle=0.2, steering=0.42, lap_number=1))
+    assert "Brake" in [cue.text for cue in heard]
+
+
+def test_dense_samples_still_find_the_corner():
+    import math
+
+    samples = []
+    radius = 35.0
+    for step in range(0, 80):
+        dist = 300 + step * 0.5
+        samples.append(
+            Sample(
+                t=step * 0.03, lap_dist_m=dist, track_length_m=2000, speed_mps=40,
+                throttle=1, brake=0, steering=0, gear=4, rpm=7000, lap_number=1,
+                sector=1, in_pits=False, last_lap_time_s=0, best_lap_time_s=0,
+                lap_invalid=False, track="Spa", car="GT3", x=float(dist), z=0.0,
+            )
+        )
+    for step in range(1, 160):
+        angle = step / 160 * math.pi / 2
+        dist = 340 + step * 0.5
+        samples.append(
+            Sample(
+                t=10 + step * 0.03, lap_dist_m=dist, track_length_m=2000, speed_mps=28,
+                throttle=0.2, brake=0.5, steering=0.45, gear=3, rpm=6000, lap_number=1,
+                sector=1, in_pits=False, last_lap_time_s=0, best_lap_time_s=0,
+                lap_invalid=False, track="Spa", car="GT3",
+                x=340 + radius * math.sin(angle), z=radius * (1 - math.cos(angle)),
+            )
+        )
+    cues = estimate_cues(samples, "GT3")
+    assert cues
+    ahead = hud_state(
+        speed_mps=42, lap_dist_m=cues[0].brake_m - 4, length_m=2000, brake=0,
+        points=cues, learning=True,
+    )
+    assert ahead.phase in ("ready", "brake", "braking")
+    assert ahead.headline != "learning lap"
+
+
+def test_learned_corners_and_best_lap_survive_a_restart(tmp_path):
+    from lmu_voice_coach.engine import Engine
+    from lmu_voice_coach.hud import cues_from_rows, cues_to_rows, points_from_corners
+    from lmu_voice_coach.overlay import gather_overlay
+    from lmu_voice_coach.store import Store
+    from helpers import blank_trace, fill
+
+    store = Store(tmp_path)
+    store.save_cues("Spa", "GT3", cues_to_rows([_point()]))
+    engine = Engine(Store(tmp_path), Settings(), speaker=object())
+    engine._ensure_reference("Spa", "GT3")
+    assert cues_from_rows(Store(tmp_path).get_cues("Spa", "GT3"))
+    overlay = gather_overlay(
+        engine.session,
+        sample(track="Spa", car="GT3", lap_dist_m=470, speed_mps=50, steering=0.02),
+        Settings(),
+    )
+    assert overlay.phase in ("ready", "brake")
+    assert overlay.headline in ("GET READY", "BRAKE")
+
+    trace = blank_trace()
+    fill(trace, 400, 560, brake=0.85)
+    fill(trace, 460, 580, speed=20.0)
+    best = Store(tmp_path / "best")
+    best.save_best(trace, 90.0)
+    again = Engine(Store(tmp_path / "best"), Settings(), speaker=object())
+    again._ensure_reference(trace.track, trace.car)
+    assert again.session.corners
+    assert again.session.reference is not None
+    corner = again.session.corners[0]
+    seen = []
+    for dist in range(max(0, int(corner.apex_dist_m) - 300), int(corner.apex_dist_m)):
+        state = hud_state(
+            speed_mps=50,
+            lap_dist_m=float(dist),
+            length_m=trace.track_length_m,
+            brake=0,
+            points=points_from_corners(again.session.corners),
+            learning=False,
+        )
+        seen.append(state.phase)
+    assert "ready" in seen or "brake" in seen
+    assert "learning" not in seen
 
 
 def test_voice_is_brake_then_speed_then_throttle():

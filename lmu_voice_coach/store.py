@@ -25,11 +25,13 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.best_path = self.root / "best_laps.json"
         self.pro_path = self.root / "pro_laps.json"
+        self.cues_path = self.root / "learned_cues.json"
         self.settings_path = self.root / "settings.json"
         self.sessions = self.root / "sessions"
         self.sessions.mkdir(parents=True, exist_ok=True)
         self._best = self._read_json(self.best_path)
         self._pro = self._read_json(self.pro_path)
+        self._cues = self._read_json(self.cues_path)
 
     def key(self, track: str, car: str) -> str:
         return f"{track.strip()}|{car.strip()}"
@@ -58,6 +60,16 @@ class Store:
         payload = _trace_to_json(trace, lap_time_s)
         self._pro[self.key(trace.track, trace.car)] = payload
         self._write_json(self.pro_path, self._pro)
+
+    def get_cues(self, track: str, car: str) -> list:
+        rows = self._cues.get(self.key(track, car))
+        return list(rows) if isinstance(rows, list) else []
+
+    def save_cues(self, track: str, car: str, rows: list) -> None:
+        if not track or not car or not rows:
+            return
+        self._cues[self.key(track, car)] = rows
+        self._write_json(self.cues_path, self._cues)
 
     def save_best(self, trace: LapTrace, lap_time_s: float) -> None:
         payload = _trace_to_json(trace, lap_time_s)
@@ -90,6 +102,8 @@ class Store:
             "overlay_opacity",
             "overlay_hotkey",
             "overlay_placed",
+            "record_session",
+            "mark_hotkey",
         ):
             if name in raw:
                 setattr(settings, name, raw[name])
@@ -111,6 +125,9 @@ class Store:
             settings.voice_beeps = False
         if not isinstance(settings.overlay_placed, bool):
             settings.overlay_placed = False
+        if not isinstance(settings.record_session, bool):
+            settings.record_session = False
+        settings.mark_hotkey = normalise_hotkey(getattr(settings, "mark_hotkey", "F9") or "F9")
         settings.overlay_x = clamp_position(settings.overlay_x, 80)
         settings.overlay_y = clamp_position(settings.overlay_y, 80)
         settings.overlay_scale = clamp_scale(settings.overlay_scale)
@@ -142,6 +159,8 @@ class Store:
                 "overlay_opacity": float(settings.overlay_opacity),
                 "overlay_hotkey": settings.overlay_hotkey,
                 "overlay_placed": bool(settings.overlay_placed),
+                "record_session": bool(getattr(settings, "record_session", False)),
+                "mark_hotkey": getattr(settings, "mark_hotkey", "F9"),
             },
         )
 

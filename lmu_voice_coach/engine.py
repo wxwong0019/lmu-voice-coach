@@ -78,6 +78,10 @@ class Engine:
         self._demo_logged = 0.0
         self._loop_error = ""
         self._loop_error_at = 0.0
+        self._last_sample = None
+        from .record import SessionRecorder
+
+        self.recorder = SessionRecorder(store.root)
         self.session_dir = store.sessions / time.strftime("%Y%m%d_%H%M%S")
 
     def start(self) -> None:
@@ -94,6 +98,7 @@ class Engine:
             thread.join()
         # The poll thread has left the mapping before it is unmapped.
         self.source.close()
+        self.recorder.close()
         self._flush_summary()
         self.speaker.stop()
 
@@ -200,6 +205,8 @@ class Engine:
                 if sample is not None and self.settings.coaching:
                     self._ensure_reference(sample.track, sample.car)
                     phrases = self.session.feed(sample)
+                    self._store_cues(sample)
+                    self._record(sample)
         if coaching or playing_demo:
             self._speak(phrases, sample)
         elif phrases:
@@ -281,7 +288,15 @@ class Engine:
         pro = self.store.get_pro(track, car) if self.settings.reference_mode == "pro" else None
         loaded = pro if pro is not None else self.store.get_best(track, car)
         if loaded is None:
-            self.session.status_note = "New car or track. Learning the first laps."
+            from .hud import cues_from_rows
+
+            learned = cues_from_rows(self.store.get_cues(track, car))
+            if learned:
+                self.session._persistent_cues = learned
+                self.session._hud_points = learned
+                self.session.status_note = "Corners from the last session on this track."
+            else:
+                self.session.status_note = "New car or track. Learning the first laps."
             return
         trace, lap_time = loaded
         self.session.load_reference(trace, lap_time)
@@ -289,6 +304,38 @@ class Engine:
             self.session.status_note = f"Pro reference {self.session.status_note}"
         elif self.settings.reference_mode == "pro":
             self.session.status_note = "No pro lap for this car. Using your best. " + self.session.status_note
+
+    def _record(self, sample) -> None:
+        self._last_sample = sample
+        if not getattr(self.settings, "record_session", False) or sample is None:
+            return
+        hud = getattr(self.session, "_last_hud", None)
+        self.recorder.write_sample(sample, getattr(hud, "phase", ""), getattr(hud, "headline", ""))
+
+    def mark_issue(self) -> None:
+        with self._lock:
+            sample = self._last_sample
+            if getattr(self.settings, "record_session", False) and not self.recorder.active and sample is not None:
+                self.recorder.open(sample.track, sample.car)
+            self.recorder.mark(sample, "issue")
+        where = "no sample yet" if sample is None else f"{sample.lap_dist_m:.0f} m"
+        self._log(f"mark issue {where}")
+
+    def set_recording(self, enabled: bool) -> None:
+        self.settings.record_session = bool(enabled)
+        if not enabled:
+            self.recorder.close()
+        self.store.save_settings(self.settings)
+
+    def _store_cues(self, sample) -> None:
+        if not getattr(self.session, "_cues_dirty", False):
+            return
+        if not sample.track or not sample.car:
+            return
+        from .hud import cues_to_rows
+
+        self.session._cues_dirty = False
+        self.store.save_cues(sample.track, sample.car, cues_to_rows(self.session._persistent_cues))
 
     def use_reference(self, mode: str) -> None:
         self.settings.reference_mode = "pro" if mode == "pro" else "best"

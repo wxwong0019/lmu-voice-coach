@@ -14,7 +14,9 @@ from .trace import signed_delta_m
 
 APPROACH_M = 250.0
 BRAKE_FLASH_M = 12.0
-READY_S = 3.0
+# Amber warning is a short beat before the brake point, not a long approach.
+READY_S = 1.8
+READY_MAX_S = 3.0
 DEFAULT_LEAD_S = 0.5
 BEGINNER_DECEL = 0.85
 # Below this the car is crawling; never keep a brake target.
@@ -38,6 +40,25 @@ def car_class(name: str) -> str:
     if "gte" in text:
         return "gte"
     return "gt3"
+
+
+@dataclass
+class CueLatch:
+    """Remembers the live cue so GET READY cannot stick after the brake point or a crash."""
+
+    corner: str = ""
+    ready_t: float | None = None
+    brake_latched: bool = False
+    suppressed: str = ""
+    speed_t: float = -1e9
+    speed: float = 0.0
+    applied_t: float | None = None
+
+    def reset(self) -> None:
+        self.corner = ""
+        self.ready_t = None
+        self.brake_latched = False
+        self.suppressed = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +251,101 @@ def throttle_advice(
     return "full", 1.0, "green"
 
 
+def _incident(
+    latch: CueLatch | None,
+    *,
+    now_t: float,
+    speed_mps: float,
+    in_pits: bool,
+    gear: int,
+    off_track: bool,
+    rear_slip: float,
+    yaw_rate: float,
+) -> str:
+    """Why the cue should drop. Empty when the car is still in a normal approach."""
+    if in_pits:
+        return "pit"
+    if gear < 0:
+        return "reverse"
+    if off_track:
+        return "off"
+    if rear_slip > 6.0 or abs(yaw_rate) > 1.0:
+        return "spin"
+    if latch is None:
+        return ""
+    if latch.applied_t == now_t:
+        return ""
+    if latch.speed_t < -1e8:
+        latch.speed_t = now_t
+        latch.speed = speed_mps
+        return ""
+    elapsed = now_t - latch.speed_t
+    if elapsed >= 0.55:
+        drop = latch.speed - speed_mps
+        latch.speed_t = now_t
+        latch.speed = speed_mps
+        if drop >= 18.0 and latch.speed + drop > 20.0:
+            return "drop"
+    return ""
+
+
+def _settle_ready(
+    zone: str,
+    latch: CueLatch | None,
+    *,
+    corner: str,
+    to_cue: float,
+    to_apex: float,
+    to_throttle: float,
+    now_t: float | None,
+    incident: str,
+) -> str:
+    """GET READY ends at the brake point. A crash, spin, or timeout clears it."""
+    passed = to_apex < -8.0 or (to_apex <= 0.0 and to_throttle < -25.0)
+    if latch is None:
+        if zone == "ready" and to_cue <= 0.0:
+            return "brake"
+        return zone
+    clock = 0.0 if now_t is None else now_t
+    fresh = latch.applied_t != clock
+    if fresh:
+        latch.applied_t = clock
+    if incident and zone != "throttle":
+        latch.suppressed = corner
+        latch.ready_t = None
+        latch.brake_latched = False
+        latch.corner = ""
+        return "cruise"
+    if passed and latch.suppressed == corner:
+        latch.suppressed = ""
+        latch.corner = ""
+        latch.ready_t = None
+        latch.brake_latched = False
+    if latch.suppressed == corner and not passed:
+        return "cruise" if zone in ("ready", "brake") else zone
+    if latch.corner != corner:
+        latch.corner = corner
+        latch.ready_t = None
+        latch.brake_latched = False
+    if to_cue <= 0.0 and to_apex > 0.0 and zone in ("ready", "brake", "braking"):
+        latch.brake_latched = True
+        latch.ready_t = None
+        if zone == "ready":
+            zone = "brake"
+    if latch.brake_latched and zone == "ready":
+        return "brake"
+    if zone == "ready":
+        if latch.ready_t is None and fresh:
+            latch.ready_t = clock
+        if latch.ready_t is not None and clock - latch.ready_t >= READY_MAX_S:
+            latch.brake_latched = True
+            latch.ready_t = None
+            return "brake"
+    elif fresh and zone != "brake":
+        latch.ready_t = None
+    return zone
+
+
 def hud_state(
     *,
     speed_mps: float,
@@ -252,9 +368,28 @@ def hud_state(
     lat_g: float = 0.0,
     throttle_delay_m: float = 0.0,
     force_gentle: bool = False,
+    now_t: float | None = None,
+    latch: CueLatch | None = None,
+    in_pits: bool = False,
+    gear: int = 1,
+    off_track: bool = False,
 ) -> HudState:
-    """One frame of the HUD. Always includes the current speed."""
+    """One frame of the HUD. Always includes the current speed.
+
+    A missing reference does not hide the cue. Known corners come from the
+    caller; a fast turn with nothing mapped still gets a live brake point.
+    """
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
+    points = _cover_unmapped(
+        points,
+        speed_mps=speed_mps,
+        lap_dist_m=lap_dist_m,
+        length_m=length_m,
+        steer=steer,
+        previous_steer=previous_steer,
+        yaw_rate=yaw_rate,
+        lat_g=lat_g,
+    )
     if not points or length_m <= 100:
         return HudState(
             phase="learning",
@@ -279,7 +414,7 @@ def hud_state(
     physics_m = stopping_metres(speed_mps, point.target_mps, decel)
     # to_cue is how far the BRAKE flash still is. It shrinks as speed rises.
     to_cue = to_apex - cue_m
-    lookout = max(APPROACH_M, speed_mps * READY_S)
+    lookout = max(8.0, speed_mps * READY_S)
     zone = "cruise"
     if already_slow and to_apex > 0:
         zone = "braking"
@@ -295,6 +430,25 @@ def hud_state(
         zone = "brake"
     else:
         zone = "braking"
+    zone = _settle_ready(
+        zone,
+        latch,
+        corner=point.name,
+        to_cue=to_cue,
+        to_apex=to_apex,
+        to_throttle=to_throttle,
+        now_t=now_t,
+        incident=_incident(
+            latch,
+            now_t=now_t if now_t is not None else 0.0,
+            speed_mps=speed_mps,
+            in_pits=in_pits,
+            gear=gear,
+            off_track=off_track,
+            rear_slip=rear_slip,
+            yaw_rate=yaw_rate,
+        ),
+    )
     live = _clamp01(brake)
     target_pedal = target_brake_pressure(
         phase=zone,
@@ -444,8 +598,48 @@ def points_from_corners(corners) -> list[CuePoint]:
     return found
 
 
+def _spaced_indices(usable, chord: float = 6.0) -> list[int]:
+    """Samples at least ``chord`` metres apart.
+
+    A 30 Hz trace is under a metre per frame in a slow corner. Neighbouring
+    points then look straight, so the bend the driver just took never becomes
+    a brake point.
+    """
+    picked = [0]
+    for index in range(1, len(usable)):
+        prev = usable[picked[-1]]
+        current = usable[index]
+        moved = math.hypot(current.x - prev.x, current.z - prev.z)
+        along = current.lap_dist_m - prev.lap_dist_m
+        if along < 0:
+            along += max(current.track_length_m, 0.0)
+        if moved >= chord or along >= chord:
+            picked.append(index)
+    return picked
+
+
+def _cue_at(number: int, apex_m: float, target: float, entry: float, length: float, decel: float) -> CuePoint:
+    target = max(12.0, target)
+    entry = max(entry, target + 8.0)
+    needed = max(0.0, entry * entry - target * target) / (2.0 * max(decel, 1.0))
+    brake_m = (apex_m - max(25.0, needed)) % length
+    return CuePoint(
+        name=f"T{number}",
+        brake_m=brake_m,
+        apex_m=apex_m % length,
+        throttle_m=(apex_m + 35.0) % length,
+        target_mps=min(target, entry),
+        entry_mps=entry,
+        peak_brake=0.8,
+    )
+
+
 def estimate_cues(samples, car: str = "") -> list[CuePoint]:
-    """Conservative corners from the x/z path. Empty until the lap has a real bend."""
+    """Conservative corners from the driven path. Empty until a real bend.
+
+    Uses the x/z line when it has shape, and steering plus a speed drop when
+    the coordinates are flat. No reference lap is required.
+    """
     usable = [item for item in samples if item.track_length_m > 100 and not item.in_pits]
     if len(usable) < 12:
         return []
@@ -461,11 +655,13 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
             observed = max(observed, drop / gap)
     if observed > 1.0:
         decel = max(decel, min(observed, 30.0))
+    spaced = _spaced_indices(usable)
     curve: list[tuple[float, float, float]] = []
-    for index in range(1, len(usable) - 1):
-        x0, z0 = usable[index - 1].x, usable[index - 1].z
-        x1, z1 = usable[index].x, usable[index].z
-        x2, z2 = usable[index + 1].x, usable[index + 1].z
+    for slot in range(1, len(spaced) - 1):
+        i0, i1, i2 = spaced[slot - 1], spaced[slot], spaced[slot + 1]
+        x0, z0 = usable[i0].x, usable[i0].z
+        x1, z1 = usable[i1].x, usable[i1].z
+        x2, z2 = usable[i2].x, usable[i2].z
         a = math.hypot(x1 - x0, z1 - z0)
         b = math.hypot(x2 - x1, z2 - z1)
         c = math.hypot(x2 - x0, z2 - z0)
@@ -473,38 +669,218 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
             continue
         area = abs((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) * 0.5
         kappa = 4.0 * area / (a * b * c)
-        speed = usable[index].speed_mps
+        speed = usable[i1].speed_mps
         if speed * speed * kappa > lat_limit * 0.55 and kappa > 0.004:
-            curve.append((usable[index].lap_dist_m, kappa, speed))
-    if not curve:
-        return []
-    groups: list[list[tuple[float, float, float]]] = [[curve[0]]]
-    for item in curve[1:]:
-        if item[0] - groups[-1][-1][0] < 40:
-            groups[-1].append(item)
-        else:
-            groups.append([item])
-    cues: list[CuePoint] = []
-    for number, group in enumerate(groups, start=1):
-        apex_m, kappa, speed = max(group, key=lambda row: row[1])
-        target = min(speed, math.sqrt(lat_limit / max(kappa, 1e-4)))
-        target = max(12.0, min(target, speed))
-        entry = max(speed, target + 8.0)
-        needed = max(0.0, entry * entry - target * target) / (2.0 * decel)
-        brake_m = (apex_m - max(25.0, needed)) % length
-        throttle_m = (apex_m + 35.0) % length
-        cues.append(
-            CuePoint(
-                name=f"T{number}",
-                brake_m=brake_m,
-                apex_m=apex_m % length,
-                throttle_m=throttle_m,
-                target_mps=target,
-                entry_mps=entry,
-                peak_brake=0.8,
+            curve.append((usable[i1].lap_dist_m, kappa, speed))
+    apexes: list[tuple[float, float, float]] = []
+    if curve:
+        groups: list[list[tuple[float, float, float]]] = [[curve[0]]]
+        for item in curve[1:]:
+            if 0 <= item[0] - groups[-1][-1][0] < 40:
+                groups[-1].append(item)
+            else:
+                groups.append([item])
+        for group in groups:
+            apex_m, kappa, speed = max(group, key=lambda row: row[1])
+            target = min(speed, math.sqrt(lat_limit / max(kappa, 1e-4)))
+            apexes.append((apex_m, max(12.0, target), max(speed, target + 8.0)))
+    apexes.extend(_steer_apexes(usable))
+    apexes.sort(key=lambda row: row[0])
+    kept: list[tuple[float, float, float]] = []
+    for apex_m, target, entry in apexes:
+        if kept and 0 <= apex_m - kept[-1][0] < 45:
+            continue
+        kept.append((apex_m, target, entry))
+    return [_cue_at(number, apex_m, target, entry, length, decel) for number, (apex_m, target, entry) in enumerate(kept, start=1)]
+
+
+def _steer_apexes(usable) -> list[tuple[float, float, float]]:
+    """Corners from the wheel and the speed drop, when x/z has no shape."""
+    found: list[tuple[float, float, float]] = []
+    index = 0
+    count = len(usable)
+    while index < count:
+        item = usable[index]
+        if abs(item.steering) < 0.18 and item.brake < 0.2:
+            index += 1
+            continue
+        start = index
+        entry = item.speed_mps
+        peak_steer = abs(item.steering)
+        slowest = item
+        while index < count:
+            step = usable[index]
+            along = step.lap_dist_m - usable[start].lap_dist_m
+            if along < 0:
+                along += step.track_length_m
+            if along > 140:
+                break
+            peak_steer = max(peak_steer, abs(step.steering))
+            if step.speed_mps < slowest.speed_mps:
+                slowest = step
+            leaving = abs(step.steering) < 0.1 and step.brake < 0.05 and index > start + 4
+            if leaving:
+                break
+            index += 1
+        drop = entry - slowest.speed_mps
+        if peak_steer >= 0.22 and drop >= 6.0 and entry > 18.0:
+            found.append((slowest.lap_dist_m, slowest.speed_mps, entry))
+        index += 1
+    return found
+
+
+def reactive_point(
+    *,
+    speed_mps: float,
+    lap_dist_m: float,
+    length_m: float,
+    steer: float,
+    previous_steer: float | None,
+    yaw_rate: float,
+    lat_g: float,
+) -> CuePoint | None:
+    """A brake point just ahead when the wheel is turning and nothing is mapped.
+
+    Lap 1 has no corner behind the car yet. The cue uses the live steering
+    angle (and yaw, when the rear is already rotating) so a fast turn still
+    says BRAKE.
+    """
+    if length_m <= 100 or speed_mps < 18.0:
+        return None
+    lock = abs(steer)
+    previous = 0.0 if previous_steer is None else abs(previous_steer)
+    turning = lock >= 0.18 and (lock >= 0.28 or lock >= previous + 0.03)
+    yawing = abs(yaw_rate) > 0.45 and abs(lat_g) > 0.7
+    if not turning and not yawing:
+        return None
+    if abs(yaw_rate) > 0.2 and speed_mps > 8.0:
+        radius = speed_mps / abs(yaw_rate)
+    else:
+        radius = 12.0 / max(lock, 0.18)
+    lat_cap = CLASS_G["gt3"][1] * 9.81
+    target = math.sqrt(max(144.0, lat_cap * max(radius, 8.0)))
+    target = max(12.0, min(target, speed_mps * 0.9))
+    if speed_mps < target + 3.0:
+        return None
+    decel = CLASS_G["gt3"][0] * 9.81 * BEGINNER_DECEL
+    needed = stopping_metres(speed_mps, target, decel)
+    apex_ahead = max(needed + 15.0, 28.0)
+    apex_m = (lap_dist_m + apex_ahead) % length_m
+    name = f"C{int(lap_dist_m // 80)}"
+    return CuePoint(
+        name=name,
+        brake_m=(apex_m - needed) % length_m,
+        apex_m=apex_m,
+        throttle_m=(apex_m + 30.0) % length_m,
+        target_mps=target,
+        entry_mps=speed_mps,
+        peak_brake=0.85,
+    )
+
+
+def _cover_unmapped(
+    points: list[CuePoint],
+    *,
+    speed_mps: float,
+    lap_dist_m: float,
+    length_m: float,
+    steer: float,
+    previous_steer: float | None,
+    yaw_rate: float,
+    lat_g: float,
+) -> list[CuePoint]:
+    """Keep a mapped corner. Add a live one only when nothing is coming up."""
+    if length_m <= 100:
+        return points
+    if points:
+        _point, _to_brake, to_apex, to_throttle = _active(points, lap_dist_m, length_m)
+        in_corner = to_throttle >= -30.0 and to_apex <= 45.0
+        approaching = 0.0 < to_apex <= 220.0
+        if in_corner or approaching:
+            return points
+    live = reactive_point(
+        speed_mps=speed_mps,
+        lap_dist_m=lap_dist_m,
+        length_m=length_m,
+        steer=steer,
+        previous_steer=previous_steer,
+        yaw_rate=yaw_rate,
+        lat_g=lat_g,
+    )
+    if live is None:
+        return points
+    return [*points, live]
+
+
+def merge_cues(existing: list[CuePoint], fresh: list[CuePoint]) -> list[CuePoint]:
+    """Keep one corner when two estimates sit on the same apex."""
+    merged = list(existing)
+    for point in fresh:
+        if any(abs(point.apex_m - kept.apex_m) < 45 for kept in merged):
+            continue
+        merged.append(point)
+    merged.sort(key=lambda item: item.apex_m)
+    return merged
+
+
+def cues_to_rows(points: list[CuePoint]) -> list[dict]:
+    return [
+        {
+            "name": point.name,
+            "brake_m": round(point.brake_m, 2),
+            "apex_m": round(point.apex_m, 2),
+            "throttle_m": round(point.throttle_m, 2),
+            "target_mps": round(point.target_mps, 2),
+            "entry_mps": round(point.entry_mps, 2),
+            "peak_brake": round(point.peak_brake, 3),
+        }
+        for point in points
+    ]
+
+
+def cues_from_rows(rows: list) -> list[CuePoint]:
+    found: list[CuePoint] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            found.append(
+                CuePoint(
+                    name=str(row.get("name") or "T"),
+                    brake_m=float(row["brake_m"]),
+                    apex_m=float(row["apex_m"]),
+                    throttle_m=float(row["throttle_m"]),
+                    target_mps=float(row["target_mps"]),
+                    entry_mps=float(row["entry_mps"]),
+                    peak_brake=float(row.get("peak_brake") or 0.85),
+                )
             )
-        )
-    return cues
+        except (KeyError, TypeError, ValueError):
+            continue
+    return found
+
+
+def refresh_cues(session, sample) -> list[CuePoint]:
+    """Corners for this frame. Reference first, then the path, then last session."""
+    if getattr(session, "corners", None):
+        return points_from_corners(session.corners)
+    base = list(getattr(session, "_persistent_cues", []) or [])
+    if sample is None:
+        return base
+    samples = getattr(getattr(session, "builder", None), "samples", []) or []
+    count = len(samples)
+    if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
+        session._hud_count = count
+        session._hud_scanned = True
+        fresh = estimate_cues(samples, getattr(sample, "car", ""))
+        if fresh:
+            merged = merge_cues(base, fresh)
+            session._persistent_cues = merged
+            if [item.apex_m for item in merged] != [item.apex_m for item in base]:
+                session._cues_dirty = True
+            base = merged
+    session._hud_points = base
+    return base
 
 
 def voice_events(

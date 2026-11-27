@@ -30,6 +30,7 @@ jobs:
         run: |
           python -m lmu_voice_coach --demo --text-only
           python -m lmu_voice_coach --demo-beginner --text-only
+          python -m lmu_voice_coach --replay-dir tests/recordings
 
   windows-exe:
     runs-on: windows-latest

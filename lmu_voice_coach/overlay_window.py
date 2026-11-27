@@ -343,9 +343,10 @@ class OverlayWindow:
 class GlobalHotkey:
     """F-key toggle. System-wide on Windows, otherwise while the coach is focused."""
 
-    def __init__(self, root: tk.Misc, callback) -> None:
+    def __init__(self, root: tk.Misc, callback, hotkey_id: int = 1) -> None:
         self.root = root
         self.callback = callback
+        self.hotkey_id = hotkey_id
         self.key = ""
         self._after: str | None = None
         self._registered = False
@@ -378,7 +379,7 @@ class GlobalHotkey:
 
     def _pump(self) -> None:
         if self._registered:
-            _drain_hotkey(self.callback)
+            _drain_hotkey(self.hotkey_id, self.callback)
         try:
             self._after = self.root.after(100, self._pump)
         except tk.TclError:
@@ -391,7 +392,7 @@ class GlobalHotkey:
             except tk.TclError:
                 pass
         if self._registered and self._hwnd:
-            _unregister_hotkey(self._hwnd)
+            _unregister_hotkey(self._hwnd, self.hotkey_id)
         self._registered = False
         self._hwnd = None
 
@@ -584,7 +585,7 @@ def _register_hotkey(hotkey: GlobalHotkey) -> bool:
     try:
         hwnd = _window_handle(hotkey.root)
         user32 = ctypes.windll.user32
-        if not user32.RegisterHotKey(hwnd, 1, 0x4000, vk):
+        if not user32.RegisterHotKey(hwnd, int(hotkey.hotkey_id), 0x4000, vk):
             return False
     except (OSError, AttributeError, tk.TclError, ValueError):
         return False
@@ -593,14 +594,14 @@ def _register_hotkey(hotkey: GlobalHotkey) -> bool:
     return True
 
 
-def _unregister_hotkey(hwnd: int) -> None:
+def _unregister_hotkey(hwnd: int, hotkey_id: int = 1) -> None:
     try:
-        ctypes.windll.user32.UnregisterHotKey(hwnd, 1)
+        ctypes.windll.user32.UnregisterHotKey(hwnd, int(hotkey_id))
     except (OSError, AttributeError):
         return
 
 
-def _drain_hotkey(callback) -> None:
+def _drain_hotkey(hotkey_id: int, callback) -> None:
     if os.name != "nt":
         return
     from ctypes import wintypes
@@ -617,5 +618,13 @@ def _drain_hotkey(callback) -> None:
 
     user32 = ctypes.windll.user32
     msg = _MSG()
+    other: list[tuple[int, int]] = []
     while user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 0x0001):
-        callback()
+        if int(msg.wParam) == int(hotkey_id):
+            callback()
+        else:
+            other.append((int(msg.wParam), int(msg.lParam)))
+    if other:
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        for wparam, lparam in other:
+            user32.PostMessageW(msg.hwnd, 0x0312, wparam, lparam)

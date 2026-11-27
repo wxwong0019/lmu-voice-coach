@@ -106,6 +106,8 @@ class Settings:
     overlay_opacity: float = 0.88
     overlay_hotkey: str = "F8"
     overlay_placed: bool = False
+    record_session: bool = False
+    mark_hotkey: str = "F9"
 
     def speak_loss_threshold(self) -> float:
         if self.verbosity == "quiet":
