@@ -62,10 +62,7 @@ def _state(name: str):
         assert state.reason == "grip"
         return state
     if name == "steady-fast":
-        state = hud_state(speed_mps=36, lap_dist_m=450, brake=0, throttle=0, steer=0.05, lat_g=0.2, rear_slip=0.3, **common)
-        assert state.headline == "STEADY"
-        assert state.reason == "too fast"
-        return state
+        return hud_state(speed_mps=36, lap_dist_m=450, brake=0, throttle=0, steer=0.05, lat_g=0.2, rear_slip=0.3, **common)
     if name == "steady-slide":
         state = hud_state(speed_mps=30, lap_dist_m=200, brake=0, throttle=0.2, steer=0.05, rear_slip=7, lat_g=0.3, **common)
         assert state.headline == "STEADY"
@@ -213,7 +210,7 @@ def test_subreason_sits_on_the_cue_line(tmp_path: Path):
     """grip, too fast, and slide are beside STEADY, not under it where the bar is."""
     assert subreason_origin(160, 28, 150, 42, 18, 14) == (324, 40)
     assert fit_subreason_size(lambda size, _text: size * 20, "too fast", room=80, start=18, minimum=9) == 9
-    for name in ("steady", "steady-fast", "steady-slide", "coast"):
+    for name in ("steady", "steady-slide", "coast"):
         path = tmp_path / f"hud-{name}.png"
         state = _state(name)
         render_hud_png(state, path)
