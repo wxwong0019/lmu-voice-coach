@@ -28,6 +28,21 @@ HYSTERESIS = 0.10
 HYSTERESIS_S = 0.12
 # Brake pedal above this means the tyre is already braking. No throttle target.
 BRAKE_IN_USE = 0.08
+# Rear slip starts spending the rear's share of the circle here, and a slide
+# is a fact by the time it reaches the second value.
+REAR_SLIP_SHRINK = 1.5
+REAR_SLIP_SLIDE = 3.5
+# Wheel angle past this is still in the corner. MORE waits until it opens.
+LOCK_STEER = 0.18
+# Positive pedal with the wheel held. 0.42 is the MORE line.
+GAS_CAP_WITH_LOCK = 0.40
+# How fast the positive pedal may rise while the car is loaded, per second.
+GAS_RAMP_PER_S = 1.5
+# Yaw, in rad/s, past the yaw the current lateral acceleration accounts for.
+# A gripped car, wheel already opening, sits near zero. One lateral-g sample
+# can cross this; the card waits SLIDE_HOLD_S before it treats that as a slide.
+YAW_OVER_GRIP = 0.18
+SLIDE_HOLD_S = 0.12
 
 
 @dataclass
@@ -201,41 +216,75 @@ def pedal_target(
     lat_limit_g: float,
     decel_g: float,
     yaw_rate: float = 0.0,
+    steer: float = 0.0,
+    front_slip: float = 0.0,
+    throttle: float = 0.0,
+    slip_rising: bool = False,
+    rear_loose: bool | None = None,
 ) -> Pedal:
     share = max(0.5, min(1.0, aggression))
     lat_limit = max(0.8, lat_limit_g) * 9.81
     long_max = max(0.8, decel_g) * share * 9.81
-    circle = max(lat_limit * share, long_max)
+    # Throttle spends the rear. The circle is the cornering budget, then
+    # shrunk by rear slip. The braking budget stays on the brake side.
+    corner_budget = lat_limit * share
+    shrink = 1.0
+    if slip > REAR_SLIP_SHRINK:
+        # Slow at first, so a straight with a little slip stays on full throttle,
+        # then gone by the time the rear is actually sliding.
+        unit = (slip - REAR_SLIP_SHRINK) / (REAR_SLIP_SLIDE - REAR_SLIP_SHRINK)
+        shrink = max(0.0, 1.0 - unit * unit)
+    circle = corner_budget * shrink
     lateral = min(abs(lat_g) * 9.81, circle)
     long_left = math.sqrt(max(0.0, circle * circle - lateral * lateral))
-    # Brake already applied is longitudinal grip already spent.
     if brake >= BRAKE_IN_USE:
         long_left = max(0.0, long_left - brake * long_max)
 
+    # Rising wheelspin is already in the circle above. It is not a second
+    # slide rule: a tenth of a metre per frame of longitudinal slip is how a
+    # normal exit puts the power down. Callers still pass the flag.
+    del slip_rising
+    # None means this one sample. The card passes the held answer, so a
+    # single dip in lateral g cannot zero the throttle.
+    if rear_loose is None:
+        loose = slip > REAR_SLIP_SLIDE or yaw_ahead(steer, yaw_rate, speed_mps, lat_g)
+    else:
+        loose = rear_loose
+    agree = yaw_agrees(steer, yaw_rate, speed_mps, lat_g) and not loose
     demand, distance, safe = _binding(
-        speed_mps, dist_m, length_m, curve, lat_limit, share, long_max, yaw_rate=yaw_rate,
+        speed_mps, dist_m, length_m, curve, lat_limit, share, long_max,
+        yaw_rate=yaw_rate if agree else 0.0,
     )
     above = safe > 0.0 and speed_mps > safe + 1.0
     real = demand >= MIN_DECEL and above and speed_mps > safe + MIN_GAP_MPS
+    push = front_push(steer, yaw_rate, speed_mps, front_slip, slip, lat_g) and real
 
     if off_track or slip > 6.0:
         signed, kind = 0.0, "slide"
+    elif loose and not push:
+        signed, kind = 0.0, "lift" if throttle > 0.05 else "steady-slide"
     elif real:
-        # Over the curve, including the yaw radius, while the rear is still
-        # holding. A mild slip does not hide that brake.
         signed = -min(1.0, demand / max(long_left, 1.0))
         kind = "brake"
-    elif slip > 3.5:
-        signed, kind = 0.0, "steady-slide"
     elif brake >= BRAKE_IN_USE:
         signed, kind = 0.0, "coast"
-    elif long_left < 0.30 * long_max:
+    elif long_left < 0.30 * max(corner_budget, 1.0):
         signed, kind = 0.0, "grip"
     else:
-        signed = min(1.0, long_left / max(long_max, 1.0))
-        kind = "go"
-    word, reason = _label(signed, kind, real, above, distance)
-    return Pedal(signed, word, reason, above, real, distance, safe)
+        signed = min(1.0, long_left / max(corner_budget, 1.0))
+        if abs(steer) >= LOCK_STEER:
+            signed = min(signed, GAS_CAP_WITH_LOCK)
+        if signed < 0.14:
+            signed, kind = 0.0, "grip"
+        else:
+            kind = "go"
+    # READY is the last couple of seconds before the stop. A mild demand
+    # further out is a lift, so the yellow word cannot sit there for a whole straight.
+    label_distance = distance
+    if speed_mps > 1.0 and distance > speed_mps * 2.6 and signed > -0.42:
+        label_distance = 0.0
+    word, reason = _label(signed, kind, real, above, label_distance)
+    return Pedal(signed, word, reason, above, real, label_distance, safe)
 
 
 def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0):
@@ -296,10 +345,125 @@ def _yaw_speed(speed: float, yaw_rate: float, lat_limit: float, share: float) ->
     return math.sqrt(max(lat_limit, 0.1) / kappa) * math.sqrt(max(0.5, min(1.0, share)))
 
 
+def yaw_over_grip(speed: float, yaw: float, lat_g: float) -> float:
+    """How far yaw is past the lateral acceleration the tyres are making.
+
+    A car on its tyres has lateral acceleration about equal to speed times
+    yaw, so this is near zero while the wheel is opening on exit. A rear
+    that has let go keeps rotating after the lateral g falls away.
+    """
+    if speed < 8.0:
+        return 0.0
+    supported = abs(lat_g) * 9.81 / speed
+    return abs(yaw) - supported
+
+
+def _opposite_lock(steer: float, yaw: float) -> bool:
+    """The wheel is against the rotation. That is the rear, not road noise."""
+    return abs(steer) >= 0.05 and steer * yaw < 0.0 and abs(yaw) > 0.40
+
+
+def yaw_ahead(steer: float, yaw: float, speed: float, lat_g: float = 0.0) -> bool:
+    """This sample has the rear rotating past the grip it still has.
+
+    A nearly straight wheel with a small yaw is road noise. Opposite lock
+    counts once the yaw is real. Yaw merely larger than the steering does
+    not: that is how a gripped exit looks.
+    """
+    if abs(yaw) < 0.30:
+        return False
+    if _opposite_lock(steer, yaw):
+        return True
+    return yaw_over_grip(speed, yaw, lat_g) > YAW_OVER_GRIP
+
+
+def yaw_agrees(steer: float, yaw: float, speed: float, lat_g: float = 0.0) -> bool:
+    """Live yaw may lower the safe speed while the rear is still holding.
+
+    Agreeing means the same direction. It does not mean the yaw matches the
+    wheel's magnitude: the wheel opens before the car does.
+    """
+    if abs(yaw) < 0.22 or abs(steer) < 0.08:
+        return False
+    if steer * yaw <= 0:
+        return False
+    if yaw_ahead(steer, yaw, speed, lat_g):
+        return False
+    return True
+
+
+def front_push(
+    steer: float,
+    yaw: float,
+    speed: float,
+    front_slip: float,
+    rear_slip: float,
+    lat_g: float = 0.0,
+) -> bool:
+    """Fronts locking, rear still holding.
+
+    front_slip is how far the front wheels are slower than the car, in m/s.
+    It is lockup, not a lateral slip angle, and it is never negative.
+    A front that only pushes sideways, with the wheels still rolling, is not
+    this signal. That car is still gripped, so the brake comes from the
+    safe speed on its own.
+    """
+    if rear_slip >= 2.0 or front_slip < 1.2:
+        return False
+    if yaw_ahead(steer, yaw, speed, lat_g):
+        return False
+    if abs(steer) < 0.12 or steer * yaw < 0.0:
+        return False
+    return True
+
+
+class RearSlide:
+    """Whether the card may treat the rear as loose.
+
+    Wheelspin past the slide line, and opposite lock, are immediate. Yaw
+    that merely exceeds the grip has to last a tenth of a second. One
+    lateral-g sample dips that far on a car that is still on its tyres.
+    The same timestamp returns the same answer, so the card and the glass agree.
+    """
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+        self.active: bool = False
+        self.seen_t: float | None = None
+
+    def update(
+        self,
+        now_t: float | None,
+        steer: float,
+        yaw: float,
+        speed: float,
+        lat_g: float,
+        slip: float,
+    ) -> bool:
+        if now_t is not None and self.seen_t is not None and now_t == self.seen_t:
+            return self.active
+        self.seen_t = now_t
+        if slip > REAR_SLIP_SLIDE or _opposite_lock(steer, yaw):
+            self.since = now_t
+            self.active = True
+            return True
+        if yaw_ahead(steer, yaw, speed, lat_g):
+            if self.since is None:
+                self.since = now_t
+            held = now_t is None or now_t - (self.since or now_t) >= SLIDE_HOLD_S
+            self.active = bool(held)
+            return self.active
+        self.since = None
+        self.active = False
+        return False
+
+
 def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -> tuple[str, str]:
     """The word is this pedal. READY is a brake target whose point is still ahead."""
     if kind == "slide":
         return "EASE", "slide"
+    if kind == "lift":
+        return "LIFT", "slide"
     if kind == "steady-slide":
         return "STEADY", "slide"
     if signed <= -0.05:
@@ -307,10 +471,10 @@ def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -
         # while a real stop is still ahead and the car is above the curve.
         if signed <= -0.42:
             return "BRAKE", ""
-        if real and above and distance > 30.0 and signed <= -0.18:
+        if real and above and distance > 30.0 and signed <= -0.30:
             return "READY", ""
         return "LIFT", ""
-    if signed >= 0.78:
+    if signed >= 0.72:
         return "FULL", ""
     if signed >= 0.42:
         return "MORE", ""
@@ -335,8 +499,21 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     shown = getattr(latch, "plan_pedal", None)
     sliding = raw.word == "EASE" or raw.reason == "slide"
     shown_sliding = isinstance(shown, Pedal) and (shown.word == "EASE" or shown.reason == "slide")
-    braking_now = isinstance(shown, Pedal) and shown.signed <= -0.05
-    if sliding and not shown_sliding and not braking_now:
+    # A rear letting go replaces BRAKE at once. The hold must not keep a brake
+    # word over a slide, and it must follow LIFT/STEADY/EASE as the throttle moves.
+    if sliding and isinstance(shown, Pedal) and shown.reason == "slide" and {shown.word, raw.word} <= {"EASE", "LIFT"}:
+        # Slip crossing the big-slide line is the same moment. Keep the word up.
+        kept = Pedal(raw.signed, shown.word, "slide", raw.above, False, raw.distance_m, raw.safe_mps)
+        latch.plan_pedal = kept
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return kept
+    if sliding and isinstance(shown, Pedal) and (shown.word != raw.word or shown.reason != "slide"):
+        latch.plan_pedal = raw
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return raw
+    if sliding and not shown_sliding:
         latch.plan_pedal = raw
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
@@ -348,9 +525,9 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         latch.plan_pending_t = None
         return latch.plan_pedal
     if shown_sliding and not sliding:
-        # Throttle waits out the slip. A brake that stays for a tenth replaces it,
-        # so one loose sample cannot hide the corner and cannot flicker with it.
-        wait = HYSTERESIS_S if raw.signed <= -0.05 else 0.40
+        # Stay with the slide long enough that a corner sample cannot
+        # rename it, and a slide sample cannot rename the corner, every frame.
+        wait = 0.40
         pending = getattr(latch, "plan_pending_signed", None)
         if pending is None or (raw.signed <= -0.05) != (pending <= -0.05):
             latch.plan_pending_signed = raw.signed
@@ -398,6 +575,36 @@ def _leaving_brake(shown, raw: Pedal) -> Pedal:
     if isinstance(shown, Pedal) and shown.word in ("BRAKE", "LIFT") and raw.word == "READY":
         return Pedal(raw.signed, "LIFT", "", raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
     return raw
+
+
+def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: float) -> Pedal:
+    """The positive pedal rises slowly while the car is loaded or the wheel is turned.
+
+    A one-frame drop in lateral g cannot become FULL.
+    """
+    if latch is None or now_t is None:
+        return raw
+    if getattr(latch, "_ramp_t", None) == now_t:
+        return getattr(latch, "_ramp_pedal", raw)
+    loaded = abs(lat_g) > 0.8 or abs(steer) > 0.12
+    prev = float(getattr(latch, "_ramp_signed", 0.0) or 0.0)
+    prev_t = getattr(latch, "_ramp_clock", None)
+    chosen = raw
+    if loaded and raw.signed > 0.0 and prev_t is not None:
+        dt = max(0.0, min(0.25, now_t - prev_t))
+        ceiling = max(prev, 0.0) + GAS_RAMP_PER_S * dt
+        if raw.signed > ceiling + 1e-6:
+            signed = min(raw.signed, ceiling)
+            word, reason = _label(signed, "go", raw.real_brake, raw.above, raw.distance_m)
+            chosen = Pedal(signed, word, reason, raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+    if 0.0 < chosen.signed < 0.14:
+        word, reason = _label(0.0, "grip", chosen.real_brake, chosen.above, chosen.distance_m)
+        chosen = Pedal(0.0, word, reason, chosen.above, chosen.real_brake, chosen.distance_m, chosen.safe_mps)
+    latch._ramp_signed = chosen.signed if chosen.signed > 0.0 else 0.0
+    latch._ramp_clock = now_t
+    latch._ramp_t = now_t
+    latch._ramp_pedal = chosen
+    return chosen
 
 
 def _kind(pedal: Pedal) -> str:

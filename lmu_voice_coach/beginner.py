@@ -42,18 +42,23 @@ def classify_event(event: BrakeEvent) -> str | None:
     if event.release_t is not None and event.peak_t:
         release_time = event.release_t - event.peak_t
 
+    duration = None
+    if event.release_t is not None:
+        duration = event.release_t - event.start_t
+    # A long stop is an early brake that was held, not a timid one.
+    long_stop = duration is not None and duration >= 2.5
     if event.max_front_slip > 8.0 and event.peak > 0.4:
         return "ease the brake, the fronts are locking"
     if event.brake_at_max_steer > 0.60 and event.max_steer > 0.50:
         return "too much brake while turning"
-    if event.peak < 0.60:
+    if event.peak < 0.60 and not long_stop:
         return "brake harder at first"
     abrupt = release_time is not None and release_time < 0.22 and event.steer_at_release < 0.20
     if abrupt:
         return "release the brake more smoothly"
     if event.peak >= 0.75 and event.steer_at_release < 0.18 and release_time is not None and release_time < 0.45:
         return "trail the brake into the turn"
-    if event.peak < 0.78:
+    if event.peak < 0.78 and not long_stop:
         return "brake harder at first"
     if event.brake_at_min_speed > 0.25 and event.min_speed < event.start_speed - 8:
         return "off the brake by the apex"

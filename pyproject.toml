@@ -1,6 +1,6 @@
 [project]
 name = "lmu-voice-coach"
-version = "0.3.4"
+version = "0.3.5"
 description = "Offline spoken driving coach for Le Mans Ultimate."
 requires-python = ">=3.10"
 dependencies = ["pyttsx3>=2.90"]

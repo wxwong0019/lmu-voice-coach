@@ -66,7 +66,8 @@ def _state(name: str):
     if name == "steady-fast":
         return hud_state(speed_mps=36, lap_dist_m=450, brake=0, throttle=0, steer=0.05, lat_g=0.2, rear_slip=0.3, **common)
     if name == "steady-slide":
-        state = hud_state(speed_mps=30, lap_dist_m=200, brake=0, throttle=0.2, steer=0.05, rear_slip=4.2, lat_g=0.3, **common)
+        # Off the throttle with the rear loose. The word is STEADY, reason slide.
+        state = hud_state(speed_mps=30, lap_dist_m=200, brake=0, throttle=0.0, steer=0.05, rear_slip=4.2, lat_g=0.3, **common)
         assert state.headline == "STEADY"
         assert state.reason == "slide"
         return state

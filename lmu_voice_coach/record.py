@@ -279,7 +279,7 @@ class ReplaySummary:
 
 def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
     """Run the coach on a recording and write the cue timeline."""
-    from .coach import CoachSession
+    from .coach import CoachSession, rear_slip_rising
     from .hud import hud_state, refresh_cues
     from .models import Settings
 
@@ -308,6 +308,7 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
             points=points,
             throttle=sample.throttle,
             steer=sample.steering,
+            front_slip=sample.front_slip,
             yaw_rate=sample.yaw_rate,
             rear_slip=sample.rear_slip,
             lat_g=sample.lat_g,
@@ -315,7 +316,8 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
             latch=getattr(session, "_cue_latch", None),
             in_pits=sample.in_pits,
             gear=sample.gear,
-            off_track=sample.track_edge_m > 1.0 and abs(sample.lateral_m) > sample.track_edge_m + 0.5,
+            off_track=bool(getattr(session, "off_track", None) and session.off_track.active),
+            slip_rising=rear_slip_rising(session, sample),
             aggression=aggression,
             curve=getattr(session, "_speed_curve", None),
         )

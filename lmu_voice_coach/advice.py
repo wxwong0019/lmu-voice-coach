@@ -220,9 +220,10 @@ def compare_metrics(
         add("smooth_brake", 0.01, current.roughness)
 
     peak_gap = reference.peak_brake - current.peak_brake
-    if peak_gap >= 0.18 and reference.peak_brake >= 0.55:
+    early_or_long = brake_delta <= -8.0 or current.release_time_s > reference.release_time_s + 0.45
+    if not early_or_long and peak_gap >= 0.18 and reference.peak_brake >= 0.55:
         add("brake_harder", 0.01, peak_gap)
-    elif current.time_to_peak_s > reference.time_to_peak_s + 0.35 and current.peak_brake + 0.1 >= reference.peak_brake:
+    elif not early_or_long and current.time_to_peak_s > reference.time_to_peak_s + 0.35 and current.peak_brake + 0.1 >= reference.peak_brake:
         late = current.time_to_peak_s - reference.time_to_peak_s
         add("brake_harder", late, late)
 
