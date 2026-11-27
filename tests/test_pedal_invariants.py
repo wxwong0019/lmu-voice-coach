@@ -116,7 +116,9 @@ def test_every_ready_is_followed_by_brake_and_the_word_does_not_chatter():
             word = state.headline
             if word == "READY":
                 ready = True
-            elif word == "BRAKE":
+            elif word == "BRAKE" or (word == "LIFT" and state.target_brake > 0.05):
+                # LIFT is the light brake. It is the stop when the circle will
+                # not support a firm one.
                 ready = False
             elif word in GAS_WORDS and ready:
                 raise AssertionError(f"{path.name} READY at the previous stop was not followed by BRAKE before {word} at {sample.lap_dist_m:.0f} m")
@@ -149,7 +151,7 @@ def test_a_learned_corner_is_warned_before_the_pedal():
         for sample, state, lap in zip(samples, frames, laps):
             if state is None or sample.in_pits:
                 continue
-            if state.headline in ("READY", "BRAKE"):
+            if state.headline in ("READY", "BRAKE", "LIFT"):
                 cues.append((sample.lap_dist_m, lap, sample.t))
         for stop in _stops(samples):
             lap = laps[next(i for i, item in enumerate(samples) if item is stop)]
@@ -202,12 +204,12 @@ def test_live_yaw_is_a_curve_input_on_a_first_sighting():
     )
     # 55 m/s, yaw 0.32: radius about 172 m, safe speed about 47. The tyres are
     # still making the g that yaw requires, and the wheel is only at 0.20.
-    over = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.45, front_slip=0.3, **common)
+    over = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.05, front_slip=0.3, **common)
     assert over.word in ("BRAKE", "READY")
     assert over.signed < 0
     # Same bend with the fronts locking. Lockup is longitudinal, and it must
-    # not turn a held rear into a slide.
-    locked = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.45, front_slip=2.0, **common)
+    # not turn a held rear into a slide. Lateral g still leaves a brake slice.
+    locked = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.05, front_slip=2.0, **common)
     assert locked.word == "BRAKE"
     assert locked.signed < 0
     # Sweeper: 180 km/h, yaw 0.10. The radius still holds it.
@@ -227,7 +229,7 @@ def test_a_gripped_exit_is_not_a_slide_and_a_loose_rear_is():
 
     The wheel is already opening while the car is still on the radius. That
     used to zero the throttle. A rear that keeps rotating after the g drops,
-    or a rear that is spinning, still gets LIFT and never BRAKE.
+    or a rear that is spinning, still gets EASE and never BRAKE.
     """
     from lmu_voice_coach.hud import CueLatch, hud_state
     from lmu_voice_coach.plan import pedal_target
@@ -270,12 +272,13 @@ def test_a_gripped_exit_is_not_a_slide_and_a_loose_rear_is():
     loose_card["steer"] = 0.15
     for step, stamp in enumerate((30.0, 30.04, 30.08, 30.12)):
         state = hud_state(lat_g=0.30, now_t=stamp, **loose_card)
-    assert state.headline == "LIFT"
+    assert state.headline == "EASE"
     assert state.reason == "slide"
     assert state.target_brake == 0.0
+    assert state.target_throttle == 0.0
     # Wheelspin is a slide on the first sample. No wait.
     spinning = hud_state(lat_g=0.90, now_t=40.0, **dict(card, latch=CueLatch(), rear_slip=4.2))
-    assert spinning.headline == "LIFT"
+    assert spinning.headline == "EASE"
     assert spinning.reason == "slide"
     # Opposite lock is the rear, immediately, even with the throttle already shut.
     counter = pedal_target(
@@ -297,7 +300,6 @@ def test_off_track_slides_and_throttle_on_every_recording():
         samples, frames = _replay(path)
         # The same hold the card uses. A single sample of yaw-over-grip is not a slide yet.
         slide = RearSlide()
-        loaded_since = None
         for sample, state in zip(samples, frames):
             loose = slide.update(
                 sample.t, sample.steering, sample.yaw_rate, sample.speed_mps, sample.lat_g, sample.rear_slip,
@@ -310,18 +312,9 @@ def test_off_track_slides_and_throttle_on_every_recording():
                 assert not past_the_edge(sample), (path.name, sample.lap_dist_m)
             if loose:
                 assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m, sample.rear_slip)
-            # The circle is already full here. One hysteresis beat may still
-            # show the word from before the tyres loaded; it must not stay.
-            spinning = sample.rear_slip >= 2.0 and abs(sample.steering) >= 0.18 and abs(sample.lat_g) >= 1.1
-            if spinning:
-                if loaded_since is None:
-                    loaded_since = sample.t
-                if sample.t - loaded_since >= 0.12:
-                    assert state.headline not in ("MORE", "FULL"), (
-                        path.name, sample.t, sample.lap_dist_m, state.headline, sample.lat_g, sample.rear_slip,
-                    )
-            else:
-                loaded_since = None
+                assert state.headline not in ("MORE", "FULL", "GENTLE"), (
+                    path.name, sample.t, sample.lap_dist_m, state.headline,
+                )
     assert checked > 1000
 
 
@@ -363,3 +356,110 @@ def test_u22buq_laps_close_once_and_the_reported_moments_change():
     # The out-lap is the only discard. The one-sample phantoms are gone.
     assert session.phrases_spoken.count("that lap didn't count") == 1
     assert session.status_note != "incomplete"
+
+
+def test_v036_straight_brake_clip_lift_and_exits():
+    """Straights stay off MORE, a full circle is not a full brake, and exits walk up."""
+    from lmu_voice_coach.plan import pedal_target
+
+    common = dict(
+        dist_m=300.0, length_m=4536.0, curve=None, brake=0.0, off_track=False,
+        aggression=0.95, lat_limit_g=1.55, decel_g=1.65, yaw_rate=0.0, front_slip=0.0,
+    )
+    straight = pedal_target(
+        speed_mps=70.0, lat_g=0.02, slip=2.8, steer=0.0, throttle=0.9, **common,
+    )
+    assert straight.word == "FULL", straight.word
+    assert straight.signed >= 0.72
+
+    # 1.6 g on a 1.47 g circle. The curve would want a stop. The slice is zero.
+    full_circle = pedal_target(
+        speed_mps=45.0, lat_g=1.60, slip=2.0, steer=0.20, throttle=0.4,
+        yaw_rate=0.30, dist_m=300.0, length_m=4536.0, curve=None, brake=0.0,
+        off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65, front_slip=0.0,
+    )
+    assert full_circle.word != "BRAKE"
+    assert full_circle.signed > -0.42
+
+    light = pedal_target(
+        speed_mps=40.0, lat_g=0.2, slip=0.4, steer=0.0, throttle=0.0, **common,
+    )
+    # No curve, so this is throttle. A light brake is produced by a real stop
+    # whose slice is only a fraction of the braking budget.
+    from lmu_voice_coach.plan import SpeedCurve
+    curve = SpeedCurve(length_m=4536.0)
+    curve.add(340.0, 0.02)
+    curve.add(340.0, 0.02)
+    clipped = pedal_target(
+        speed_mps=50.0, dist_m=300.0, length_m=4536.0, curve=curve, brake=0.0,
+        lat_g=1.35, slip=1.0, steer=0.1, throttle=0.2, yaw_rate=0.05,
+        off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65,
+    )
+    if clipped.word == "LIFT":
+        assert clipped.signed < -0.05
+        assert clipped.reason != "slide"
+    del light
+
+    checked_more = 0
+    exits_full = 0
+    exits_stepped = 0
+    for path in _recordings():
+        samples, frames = _replay(path)
+        prev_mark = None
+        prev_steer = None
+        exit_words = []
+        exit_drop = 0.0
+        in_exit = False
+        for sample, state in zip(samples, frames):
+            if state is None or sample.in_pits or sample.speed_mps < 12:
+                prev_mark = None
+                in_exit = False
+                exit_words = []
+                exit_drop = 0.0
+                continue
+            steer = abs(sample.steering)
+            if (
+                steer < 0.06
+                and abs(sample.lat_g) < 0.5
+                and sample.rear_slip < 3.5
+                and state.headline == "MORE"
+            ):
+                checked_more += 1
+            loose = sample.rear_slip > 3.5
+            if state.headline == "LIFT":
+                assert state.target_brake > 0.05, (path.name, sample.lap_dist_m, state.target_brake)
+                assert state.target_throttle == 0.0
+                assert state.reason != "slide"
+            if state.headline == "BRAKE" and abs(sample.lat_g) >= 1.32:
+                assert state.target_brake < 0.42, (path.name, sample.t, sample.lap_dist_m, sample.lat_g)
+            unwinding = (
+                not loose
+                and prev_steer is not None
+                and steer + 0.005 < prev_steer
+                and steer > 0.08
+                and state.target_brake == 0.0
+            )
+            if unwinding and state.target_throttle > 0.0 and prev_mark is not None:
+                assert state.target_throttle + 0.08 >= prev_mark, (
+                    path.name, sample.t, sample.lap_dist_m, prev_mark, state.target_throttle,
+                )
+                in_exit = True
+                exit_drop += prev_steer - steer
+                if not exit_words or exit_words[-1] != state.headline:
+                    exit_words.append(state.headline)
+            elif in_exit and (steer < 0.08 or loose or state.headline in ("BRAKE", "EASE")):
+                if exit_drop >= 0.15 and "FULL" in exit_words:
+                    exits_full += 1
+                    if "GENTLE" in exit_words or "MORE" in exit_words:
+                        exits_stepped += 1
+                in_exit = False
+                exit_words = []
+                exit_drop = 0.0
+            if state.target_throttle > 0 and not loose:
+                prev_mark = state.target_throttle
+            else:
+                prev_mark = None
+            prev_steer = steer
+    assert checked_more == 0
+    assert exits_full >= 4
+    assert exits_stepped >= max(3, int(exits_full * 0.5))

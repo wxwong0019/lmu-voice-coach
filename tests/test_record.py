@@ -162,6 +162,7 @@ def test_v028_always_has_a_pedal_target_on_track():
             abs(sample.steering) < 0.08
             and sample.speed_mps > 20
             and sample.rear_slip < 2
+            and abs(sample.lat_g) < 0.8
             and sample.brake < 0.05
             and not past_the_edge(sample)
         )

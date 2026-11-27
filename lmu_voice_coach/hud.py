@@ -434,9 +434,20 @@ def hud_state(
             shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
             if latch is not None:
                 latch.plan_pedal = shown
+        elif (
+            shown.word in ("MORE", "GENTLE", "STEADY")
+            and raw.signed >= 0.72
+            and abs(steer) < 0.06
+            and abs(lat_g) < 0.5
+            and rear_slip < 3.5
+        ):
+            # A straight is the circle. Do not leave MORE up after the wheel has opened.
+            shown = raw
+            if latch is not None:
+                latch.plan_pedal = shown
         elif shown.signed > 0.0 and rear_slip > 3.5:
-            kind = "lift" if throttle > 0.05 else "steady-slide"
-            word, reason = _label(0.0, kind, False, shown.above, shown.distance_m)
+            # A real slide is EASE, mark in the centre. LIFT is only a light brake.
+            word, reason = _label(0.0, "slide", False, shown.above, shown.distance_m)
             shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
             if latch is not None:
                 latch.plan_pedal = shown
