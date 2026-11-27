@@ -188,53 +188,140 @@ def test_the_sweeper_is_not_a_brake_and_the_kink_is_not_ready():
 def test_live_yaw_is_a_curve_input_on_a_first_sighting():
     """A bend he has never driven still brakes once the yaw radius is too fast.
 
+    The rear has to still be holding. Lateral g here matches speed times yaw,
+    so the car is on that radius, and the wheel only has to point the same way.
     The same input stays quiet on a sweeper he is under, and on the fast kink
     whose radius still holds the speed he is carrying.
     """
     from lmu_voice_coach.plan import pedal_target
 
     common = dict(
-        dist_m=2800.0, length_m=4536.0, curve=None, brake=0.0, lat_g=1.1,
+        dist_m=2800.0, length_m=4536.0, curve=None, brake=0.0,
         slip=1.0, off_track=False, aggression=0.85, lat_limit_g=1.55, decel_g=1.65,
+        throttle=0.0,
     )
-    # 210 km/h on a 120 m radius, wheel already turned with the yaw. Pedal still up.
-    over = pedal_target(speed_mps=58.0, yaw_rate=58.0 / 120.0, steer=0.40, front_slip=0.3, **common)
-    assert over.word in ("BRAKE", "LIFT", "READY")
+    # 55 m/s, yaw 0.32: radius about 172 m, safe speed about 47. The tyres are
+    # still making the g that yaw requires, and the wheel is only at 0.20.
+    over = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.45, front_slip=0.3, **common)
+    assert over.word in ("BRAKE", "READY")
     assert over.signed < 0
+    # Same bend with the fronts locking. Lockup is longitudinal, and it must
+    # not turn a held rear into a slide.
+    locked = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.45, front_slip=2.0, **common)
+    assert locked.word == "BRAKE"
+    assert locked.signed < 0
     # Sweeper: 180 km/h, yaw 0.10. The radius still holds it.
-    sweeper = pedal_target(speed_mps=50.0, yaw_rate=0.10, lat_g=1.0, **{k: v for k, v in common.items() if k != "lat_g"})
+    sweeper = pedal_target(speed_mps=50.0, yaw_rate=0.10, lat_g=1.0, **common)
     assert sweeper.word != "BRAKE"
     assert sweeper.signed >= 0
     # 160 km/h on a 155 m radius. He is not over it.
-    kink = pedal_target(speed_mps=44.5, yaw_rate=44.5 / 155.0, steer=0.25, lat_g=1.0, **{k: v for k, v in common.items() if k != "lat_g"})
+    kink = pedal_target(
+        speed_mps=44.5, yaw_rate=44.5 / 155.0, steer=0.25, lat_g=1.0, **common,
+    )
     assert kink.word != "READY"
     assert kink.word != "BRAKE"
+
+
+def test_a_gripped_exit_is_not_a_slide_and_a_loose_rear_is():
+    """Yaw larger than the steering is a normal exit. Yaw larger than the g is a slide.
+
+    The wheel is already opening while the car is still on the radius. That
+    used to zero the throttle. A rear that keeps rotating after the g drops,
+    or a rear that is spinning, still gets LIFT and never BRAKE.
+    """
+    from lmu_voice_coach.hud import CueLatch, hud_state
+    from lmu_voice_coach.plan import pedal_target
+
+    # 25 m/s, yaw 0.35, 0.9 g. That is the radius the tyres are on.
+    # Steering 0.12 is well under the yaw: an opening wheel, not a slide.
+    exit_corner = dict(
+        dist_m=1600.0, length_m=4536.0, curve=None, brake=0.0, lat_g=0.90,
+        slip=1.0, off_track=False, aggression=0.85, lat_limit_g=1.55, decel_g=1.65,
+        speed_mps=25.0, yaw_rate=0.35, steer=0.12, throttle=0.70, front_slip=0.2,
+    )
+    opening = pedal_target(**exit_corner)
+    assert opening.reason != "slide"
+    assert opening.signed > 0.4
+    assert opening.word in ("FULL", "MORE", "GENTLE")
+
+    latch = CueLatch()
+    card = dict(
+        speed_mps=25.0, lap_dist_m=1600.0, length_m=4536.0, brake=0.0, points=[],
+        steer=0.12, yaw_rate=0.35, rear_slip=1.0, throttle=0.70, front_slip=0.2,
+        lat_limit_g=1.55, decel_g=1.65, latch=latch,
+    )
+    held = hud_state(lat_g=0.90, now_t=20.0, **card)
+    assert held.reason != "slide"
+    assert held.headline in ("FULL", "MORE", "GENTLE")
+    # One lateral-g sample falls over. It must not become LIFT, and it must
+    # not stick onto the next frame.
+    dipped = hud_state(lat_g=0.15, now_t=20.04, **card)
+    assert dipped.reason != "slide"
+    back = hud_state(lat_g=0.90, now_t=20.08, **card)
+    assert back.reason != "slide"
+    assert back.headline in ("FULL", "MORE", "GENTLE")
+
+    # The same yaw with the g gone is a slide, once it has held for a tenth.
+    loose_card = dict(card)
+    loose_latch = CueLatch()
+    loose_card["latch"] = loose_latch
+    loose_card["yaw_rate"] = 0.55
+    loose_card["speed_mps"] = 40.0
+    loose_card["steer"] = 0.15
+    for step, stamp in enumerate((30.0, 30.04, 30.08, 30.12)):
+        state = hud_state(lat_g=0.30, now_t=stamp, **loose_card)
+    assert state.headline == "LIFT"
+    assert state.reason == "slide"
+    assert state.target_brake == 0.0
+    # Wheelspin is a slide on the first sample. No wait.
+    spinning = hud_state(lat_g=0.90, now_t=40.0, **dict(card, latch=CueLatch(), rear_slip=4.2))
+    assert spinning.headline == "LIFT"
+    assert spinning.reason == "slide"
+    # Opposite lock is the rear, immediately, even with the throttle already shut.
+    counter = pedal_target(
+        speed_mps=40.0, yaw_rate=0.55, steer=-0.20, lat_g=0.4, throttle=0.0,
+        slip=1.0, brake=0.0, dist_m=2000.0, length_m=4536.0, curve=None,
+        off_track=False, aggression=0.85, lat_limit_g=1.55, decel_g=1.65,
+    )
+    assert counter.word != "BRAKE"
+    assert counter.reason == "slide"
 
 
 def test_off_track_slides_and_throttle_on_every_recording():
     """The v0.3.5 guards, on the saved laps."""
     from lmu_voice_coach.coach import past_the_edge
-    from lmu_voice_coach.plan import yaw_ahead
+    from lmu_voice_coach.plan import RearSlide
 
     checked = 0
     for path in _recordings():
         samples, frames = _replay(path)
+        # The same hold the card uses. A single sample of yaw-over-grip is not a slide yet.
+        slide = RearSlide()
+        loaded_since = None
         for sample, state in zip(samples, frames):
+            loose = slide.update(
+                sample.t, sample.steering, sample.yaw_rate, sample.speed_mps, sample.lat_g, sample.rear_slip,
+            )
             if state is None or sample.in_pits:
                 continue
             checked += 1
             inside = abs(sample.lateral_m) <= abs(sample.track_edge_m)
             if inside:
                 assert not past_the_edge(sample), (path.name, sample.lap_dist_m)
-            if sample.rear_slip > 3.5:
-                assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m, sample.rear_slip)
-            if sample.throttle > 0.05 and yaw_ahead(sample.steering, sample.yaw_rate, sample.speed_mps):
-                assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m)
-            loose = sample.rear_slip >= 2.0 and abs(sample.steering) >= 0.18 and abs(sample.lat_g) >= 1.1
             if loose:
-                assert state.headline not in ("MORE", "FULL"), (
-                    path.name, sample.t, sample.lap_dist_m, state.headline, sample.lat_g, sample.rear_slip,
-                )
+                assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m, sample.rear_slip)
+            # The circle is already full here. One hysteresis beat may still
+            # show the word from before the tyres loaded; it must not stay.
+            spinning = sample.rear_slip >= 2.0 and abs(sample.steering) >= 0.18 and abs(sample.lat_g) >= 1.1
+            if spinning:
+                if loaded_since is None:
+                    loaded_since = sample.t
+                if sample.t - loaded_since >= 0.12:
+                    assert state.headline not in ("MORE", "FULL"), (
+                        path.name, sample.t, sample.lap_dist_m, state.headline, sample.lat_g, sample.rear_slip,
+                    )
+            else:
+                loaded_since = None
     assert checked > 1000
 
 

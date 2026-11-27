@@ -204,6 +204,7 @@ class LapBuilder:
         self.moving = 0
         self.closed_t: float | None = None
         self.time_at_start: float | None = None
+        self.prev_t: float | None = None
         self._pending: _PendingLap | None = None
         self._stash: FinishedLap | None = None
 
@@ -215,10 +216,66 @@ class LapBuilder:
         self.moving = 0
         self.time_at_start = None
 
+    def _restarted(self, sample: Sample) -> bool:
+        """The session went back to the garage, or the car was put back on the line.
+
+        mElapsedTime only runs backwards when the session restarts. A lap
+        counter that drops to 0 with the car sent back down the road is the
+        same thing when the clock keeps running. A normal crossing stays in
+        the second half of the lap and the clock keeps going forward.
+        """
+        clock = self.prev_t is not None and sample.t < self.prev_t - 0.5
+        garage = (
+            self.prev_lap not in (None, 0)
+            and sample.lap_number == 0
+            and self.prev_dist is not None
+            and sample.lap_dist_m < self.prev_dist - 100.0
+        )
+        jumped = (
+            self.prev_dist is not None
+            and sample.track_length_m > 100
+            and self.prev_dist <= sample.track_length_m * 0.50
+            and sample.lap_dist_m < self.prev_dist - 200.0
+        )
+        return clock or garage or jumped
+
+    def _flush_abandoned(self) -> FinishedLap | None:
+        """Keep a lap that already crossed. Drop the half lap so it cannot join the next session.
+
+        The new session's mLastLapTime belongs to the new session. A lap that
+        was waiting on the clock is judged from its own duration.
+        """
+        pending = self._pending
+        stashed = self._stash
+        self._pending = None
+        self._stash = None
+        self.reset_lap()
+        self.closed_t = None
+        self.prev_dist = None
+        self.prev_lap = None
+        flushed = None
+        if pending is not None:
+            if pending.coverage >= 0.90 and pending.duration > 20.0 and pending.finished.trace is not None:
+                flushed = self._with_time(pending, pending.duration)
+            else:
+                pending.finished.valid = False
+                pending.finished.reason = "session restarted"
+                flushed = pending.finished
+        if stashed is None:
+            return flushed
+        if flushed is not None:
+            self._stash = flushed
+        return stashed
+
     def push(self, sample: Sample) -> FinishedLap | None:
-        ready = self._take_pending(sample)
-        finished = None
-        if self.prev_dist is not None and sample.track_length_m > 100 and len(self.samples) >= MIN_LAP_SAMPLES:
+        restarted = self._restarted(sample)
+        if restarted:
+            ready = self._flush_abandoned()
+            finished = None
+        else:
+            ready = self._take_pending(sample)
+            finished = None
+        if not restarted and self.prev_dist is not None and sample.track_length_m > 100 and len(self.samples) >= MIN_LAP_SAMPLES:
             wrapped = (
                 self.prev_dist > sample.track_length_m * 0.50
                 and sample.lap_dist_m < self.prev_dist - sample.track_length_m * 0.25
@@ -247,6 +304,7 @@ class LapBuilder:
                 self.count_one += 1
         self.prev_dist = sample.lap_dist_m
         self.prev_lap = sample.lap_number
+        self.prev_t = sample.t
         if ready is not None and finished is not None:
             self._stash = finished
             return ready

@@ -38,6 +38,11 @@ LOCK_STEER = 0.18
 GAS_CAP_WITH_LOCK = 0.40
 # How fast the positive pedal may rise while the car is loaded, per second.
 GAS_RAMP_PER_S = 1.5
+# Yaw, in rad/s, past the yaw the current lateral acceleration accounts for.
+# A gripped car, wheel already opening, sits near zero. One lateral-g sample
+# can cross this; the card waits SLIDE_HOLD_S before it treats that as a slide.
+YAW_OVER_GRIP = 0.18
+SLIDE_HOLD_S = 0.12
 
 
 @dataclass
@@ -215,6 +220,7 @@ def pedal_target(
     front_slip: float = 0.0,
     throttle: float = 0.0,
     slip_rising: bool = False,
+    rear_loose: bool | None = None,
 ) -> Pedal:
     share = max(0.5, min(1.0, aggression))
     lat_limit = max(0.8, lat_limit_g) * 9.81
@@ -234,26 +240,32 @@ def pedal_target(
     if brake >= BRAKE_IN_USE:
         long_left = max(0.0, long_left - brake * long_max)
 
-    loose = slip > REAR_SLIP_SLIDE or yaw_running_away(steer, yaw_rate, speed_mps)
-    agree = yaw_agrees(steer, yaw_rate, speed_mps) and not loose
+    # Rising wheelspin is already in the circle above. It is not a second
+    # slide rule: a tenth of a metre per frame of longitudinal slip is how a
+    # normal exit puts the power down. Callers still pass the flag.
+    del slip_rising
+    # None means this one sample. The card passes the held answer, so a
+    # single dip in lateral g cannot zero the throttle.
+    if rear_loose is None:
+        loose = slip > REAR_SLIP_SLIDE or yaw_ahead(steer, yaw_rate, speed_mps, lat_g)
+    else:
+        loose = rear_loose
+    agree = yaw_agrees(steer, yaw_rate, speed_mps, lat_g) and not loose
     demand, distance, safe = _binding(
         speed_mps, dist_m, length_m, curve, lat_limit, share, long_max,
         yaw_rate=yaw_rate if agree else 0.0,
     )
     above = safe > 0.0 and speed_mps > safe + 1.0
     real = demand >= MIN_DECEL and above and speed_mps > safe + MIN_GAP_MPS
-    push = front_push(steer, yaw_rate, speed_mps, front_slip, slip) and real
+    push = front_push(steer, yaw_rate, speed_mps, front_slip, slip, lat_g) and real
 
-    ahead = yaw_ahead(steer, yaw_rate, speed_mps)
     if off_track or slip > 6.0:
         signed, kind = 0.0, "slide"
-    elif (loose or (ahead and throttle > 0.05)) and not push:
+    elif loose and not push:
         signed, kind = 0.0, "lift" if throttle > 0.05 else "steady-slide"
     elif real:
         signed = -min(1.0, demand / max(long_left, 1.0))
         kind = "brake"
-    elif ahead or (slip_rising and abs(steer) > 0.12):
-        signed, kind = 0.0, "lift" if throttle > 0.05 else "steady-slide"
     elif brake >= BRAKE_IN_USE:
         signed, kind = 0.0, "coast"
     elif long_left < 0.30 * max(corner_budget, 1.0):
@@ -333,57 +345,117 @@ def _yaw_speed(speed: float, yaw_rate: float, lat_limit: float, share: float) ->
     return math.sqrt(max(lat_limit, 0.1) / kappa) * math.sqrt(max(0.5, min(1.0, share)))
 
 
-def _expected_yaw(steer: float, speed: float) -> float:
-    """Yaw a given wheel angle produces once the car is moving."""
-    return steer * min(1.0, max(speed, 0.0) / 20.0)
+def yaw_over_grip(speed: float, yaw: float, lat_g: float) -> float:
+    """How far yaw is past the lateral acceleration the tyres are making.
+
+    A car on its tyres has lateral acceleration about equal to speed times
+    yaw, so this is near zero while the wheel is opening on exit. A rear
+    that has let go keeps rotating after the lateral g falls away.
+    """
+    if speed < 8.0:
+        return 0.0
+    supported = abs(lat_g) * 9.81 / speed
+    return abs(yaw) - supported
 
 
-def yaw_ahead(steer: float, yaw: float, speed: float) -> bool:
-    """The car is rotating more than the wheel, at any speed.
+def _opposite_lock(steer: float, yaw: float) -> bool:
+    """The wheel is against the rotation. That is the rear, not road noise."""
+    return abs(steer) >= 0.05 and steer * yaw < 0.0 and abs(yaw) > 0.40
 
-    A nearly straight wheel with a small yaw is road noise, not a slide.
-    Opposite lock still counts once the yaw is real.
+
+def yaw_ahead(steer: float, yaw: float, speed: float, lat_g: float = 0.0) -> bool:
+    """This sample has the rear rotating past the grip it still has.
+
+    A nearly straight wheel with a small yaw is road noise. Opposite lock
+    counts once the yaw is real. Yaw merely larger than the steering does
+    not: that is how a gripped exit looks.
     """
     if abs(yaw) < 0.30:
         return False
-    expected = _expected_yaw(steer, speed)
-    if steer * yaw < 0 and abs(yaw) > 0.40 and abs(steer) >= 0.05:
+    if _opposite_lock(steer, yaw):
         return True
-    if abs(steer) < 0.10:
-        return False
-    return abs(yaw) > abs(expected) + 0.20
+    return yaw_over_grip(speed, yaw, lat_g) > YAW_OVER_GRIP
 
 
-def yaw_running_away(steer: float, yaw: float, speed: float) -> bool:
-    """Yaw has left the wheel: opposite lock, or far ahead of it."""
-    if abs(yaw) < 0.35:
-        return False
-    expected = _expected_yaw(steer, speed)
-    if abs(steer) >= 0.05 and steer * yaw < 0 and abs(yaw) > 0.40:
-        return True
-    if abs(steer) < 0.10:
-        return False
-    return abs(yaw) > abs(expected) + 0.28
+def yaw_agrees(steer: float, yaw: float, speed: float, lat_g: float = 0.0) -> bool:
+    """Live yaw may lower the safe speed while the rear is still holding.
 
-
-def yaw_agrees(steer: float, yaw: float, speed: float) -> bool:
-    """Live yaw may lower the safe speed only while it matches the wheel."""
+    Agreeing means the same direction. It does not mean the yaw matches the
+    wheel's magnitude: the wheel opens before the car does.
+    """
     if abs(yaw) < 0.22 or abs(steer) < 0.08:
         return False
     if steer * yaw <= 0:
         return False
-    expected = _expected_yaw(steer, speed)
-    return abs(yaw) <= abs(expected) + 0.20
+    if yaw_ahead(steer, yaw, speed, lat_g):
+        return False
+    return True
 
 
-def front_push(steer: float, yaw: float, speed: float, front_slip: float, rear_slip: float) -> bool:
-    """Steering ahead of the yaw, fronts scrubbing, rear still holding."""
+def front_push(
+    steer: float,
+    yaw: float,
+    speed: float,
+    front_slip: float,
+    rear_slip: float,
+    lat_g: float = 0.0,
+) -> bool:
+    """Fronts locking, rear still holding.
+
+    front_slip is how far the front wheels are slower than the car, in m/s.
+    It is lockup, not a lateral slip angle, and it is never negative.
+    A front that only pushes sideways, with the wheels still rolling, is not
+    this signal. That car is still gripped, so the brake comes from the
+    safe speed on its own.
+    """
     if rear_slip >= 2.0 or front_slip < 1.2:
         return False
-    expected = _expected_yaw(steer, speed)
-    if abs(expected) < 0.12 or expected * yaw < 0:
+    if yaw_ahead(steer, yaw, speed, lat_g):
         return False
-    return abs(expected) > abs(yaw) + 0.08
+    if abs(steer) < 0.12 or steer * yaw < 0.0:
+        return False
+    return True
+
+
+class RearSlide:
+    """Whether the card may treat the rear as loose.
+
+    Wheelspin past the slide line, and opposite lock, are immediate. Yaw
+    that merely exceeds the grip has to last a tenth of a second. One
+    lateral-g sample dips that far on a car that is still on its tyres.
+    The same timestamp returns the same answer, so the card and the glass agree.
+    """
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+        self.active: bool = False
+        self.seen_t: float | None = None
+
+    def update(
+        self,
+        now_t: float | None,
+        steer: float,
+        yaw: float,
+        speed: float,
+        lat_g: float,
+        slip: float,
+    ) -> bool:
+        if now_t is not None and self.seen_t is not None and now_t == self.seen_t:
+            return self.active
+        self.seen_t = now_t
+        if slip > REAR_SLIP_SLIDE or _opposite_lock(steer, yaw):
+            self.since = now_t
+            self.active = True
+            return True
+        if yaw_ahead(steer, yaw, speed, lat_g):
+            if self.since is None:
+                self.since = now_t
+            held = now_t is None or now_t - (self.since or now_t) >= SLIDE_HOLD_S
+            self.active = bool(held)
+            return self.active
+        self.since = None
+        self.active = False
+        return False
 
 
 def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -> tuple[str, str]:
