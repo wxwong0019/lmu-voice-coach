@@ -308,6 +308,36 @@ def test_voice_calls_default_off_and_brake_cues_lead_the_stops():
     assert second is not None and second <= 1330
 
 
+def test_false_brakes_stay_quiet_and_the_last_corner_is_warned():
+    """A loaded sweeper is not a brake. The corner that spins him still is."""
+    from lmu_voice_coach.coach import CoachSession
+    from lmu_voice_coach.models import Settings
+    from lmu_voice_coach.record import load_recording
+
+    path = Path(__file__).resolve().parent / "recordings" / "Fuji_v032_marks.lmurec"
+    samples, marks, _header = load_recording(path)
+    assert [round(mark["t"], 3) for mark in marks] == [72.582, 107.582, 128.523, 160.203, 166.113]
+    session = CoachSession(settings=Settings())
+    false = 0
+    warned_last = False
+    warned = {mark["t"]: False for mark in marks[:3]}
+    for sample in samples:
+        session.feed(sample)
+        state = session._last_hud
+        if state is None:
+            continue
+        if 154.5 <= sample.t <= 160.4 and state.headline in ("BRAKE", "READY", "LIFT"):
+            false += 1
+        if 164.5 <= sample.t < 166.113 and state.headline in ("BRAKE", "LIFT") and sample.speed_mps > 40:
+            warned_last = True
+        for mark in marks[:3]:
+            if mark["t"] - 8 <= sample.t <= mark["t"] and state.headline in ("BRAKE", "LIFT", "READY"):
+                warned[mark["t"]] = True
+    assert false == 0
+    assert warned_last
+    assert all(warned.values())
+
+
 def test_packaged_recordings_replay():
     folder = Path(__file__).resolve().parent / "recordings"
     folder.mkdir(exist_ok=True)

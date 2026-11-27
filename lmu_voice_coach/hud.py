@@ -187,6 +187,20 @@ def clamp_lead(value: object) -> float:
     return min(1.2, max(0.2, number))
 
 
+def speed_over_radius(speed_mps: float, yaw_rate: float, aggression: float = AGGRESSION_DEFAULT, lat_limit_g: float = CLASS_G["gt3"][1]) -> bool:
+    """True when this yaw radius cannot hold the current speed at the allowed lateral g.
+
+    A fast sweeper that is still inside that limit is not a brake. The check
+    fires only once the car is already a few metres per second over it.
+    """
+    if speed_mps < 25.0 or abs(yaw_rate) < 0.2:
+        return False
+    radius = speed_mps / abs(yaw_rate)
+    allowed = max(0.8, lat_limit_g) * clamp_aggression(aggression) * 9.81
+    limit = math.sqrt(max(1.0, allowed * radius))
+    return speed_mps > limit + 3.0
+
+
 def usable_decel(max_decel: float | None, *, conservative: bool, aggression: float | None = None) -> float:
     """Braking grip the cue is allowed to use. Higher aggression brakes later."""
     capable = max_decel if max_decel and max_decel > 6.0 else CLASS_G["gt3"][0] * 9.81
@@ -481,6 +495,30 @@ def hud_state(
     )
     if latch is not None and now_t is not None and latch.frame_t == now_t and latch.cached is not None:
         return latch.cached  # type: ignore[return-value]
+    over_radius = speed_over_radius(speed_mps, yaw_rate, aggression, lat_limit_g) and not off_track and rear_slip < 4.0
+    if (not points or length_m <= 100) and over_radius:
+        return _present(
+            _ensure_target(
+                HudState(
+                    phase="brake",
+                    speed_mps=speed_mps,
+                    speed_text=speed_text,
+                    headline="BRAKE",
+                    hint="",
+                    next_line="",
+                    bar_fill=1.0,
+                    bar_label="",
+                    brake_guide=0.0,
+                    accent="red",
+                    target_mps=0.0,
+                    corner_name="",
+                    draw_arrow=True,
+                ),
+                steer, rear_slip, lat_g, off_track, throttle, 0.0, speed_mps,
+                reference_throttle, reference_speed, latch, aggression, lat_limit_g,
+            ),
+            latch, now_t,
+        )
     if not points or length_m <= 100:
         return _present(
             _ensure_target(
@@ -555,6 +593,10 @@ def hud_state(
             yaw_rate=yaw_rate,
         ),
     )
+    # Already past the radius the tyres can hold, and not yet a spin. A slide
+    # (big rear slip or off the track) keeps the ease / reset behaviour.
+    if over_radius and not off_track and rear_slip < 4.0:
+        zone = "brake"
     live = _clamp01(brake)
     target_pedal = target_brake_pressure(
         phase=zone,
@@ -603,7 +645,7 @@ def hud_state(
             **{key: pedal[key] for key in ("live_brake", "target_brake", "brake_match", "show_brake_bar")},
         ))
     if zone == "brake":
-        word = _slow_word(speed_mps, point.target_mps, target_pedal)
+        word = "BRAKE" if over_radius else _slow_word(speed_mps, point.target_mps, target_pedal)
         return show(HudState(
             "brake", speed_mps, speed_text, word, target_text,
             preview, 1.0, target_text, pedal["brake_guide"], _word_color(word), point.target_mps, point.name,
@@ -1256,10 +1298,10 @@ def reactive_point(
     previous = 0.0 if previous_steer is None else abs(previous_steer)
     turning = lock >= 0.18 and (lock >= 0.28 or lock >= previous + 0.03)
     yawing = abs(yaw_rate) > 0.45 and abs(lat_g) > 0.7
-    # A fast car already loading the tyres, or a hard stop with nothing mapped ahead.
-    fast_load = speed_mps > 40.0 and abs(lat_g) > 0.9 and lock >= 0.05
+    # A real stop with nothing mapped. A loaded sweeper is not a stop: the
+    # radius check below decides when the speed is actually too high.
     hard_stop = brake >= 0.35 and speed_mps > 35.0
-    if not turning and not yawing and not fast_load and not hard_stop:
+    if not turning and not yawing and not hard_stop:
         return None
     if abs(yaw_rate) > 0.2 and speed_mps > 8.0:
         radius = speed_mps / abs(yaw_rate)
@@ -1268,8 +1310,8 @@ def reactive_point(
     lat_cap = CLASS_G["gt3"][1] * 9.81
     target = math.sqrt(max(144.0, lat_cap * max(radius, 8.0)))
     target = max(12.0, min(target, speed_mps * 0.9))
-    if fast_load or hard_stop:
-        # The corner is still tightening. Do not treat the speed he is carrying as the target.
+    if hard_stop:
+        # He is already stopping hard. Do not treat the speed he is carrying as the target.
         target = min(target, max(12.0, speed_mps * 0.62))
     if speed_mps < target + 3.0:
         return None
