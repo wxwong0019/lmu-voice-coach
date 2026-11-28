@@ -1145,10 +1145,13 @@ def _pedal_for(held: Pedal, word: str, mark: float, previous: Pedal | None) -> P
         mark = min(0.41, max(mark, 0.14))
     elif word in ("STEADY", "EASE", ""):
         mark = 0.0
-    if previous is not None and previous.word in ("BRAKE", "LIFT") and word in ("BRAKE", "LIFT"):
+    fall_to_lift = word == "LIFT" and previous is not None and previous.word == "BRAKE"
+    if not fall_to_lift and previous is not None and previous.word in ("BRAKE", "LIFT") and word in ("BRAKE", "LIFT"):
         step = mark - previous.signed
         if abs(step) > 0.22:
             mark = previous.signed + math.copysign(0.22, step)
+    if word == "LIFT" and not (-0.42 < mark <= -0.05):
+        mark = -0.20 if mark <= -0.42 else -0.08
     reason = held.reason if word == held.word else ""
     if word == "" and held.bound and held.reason == "trail":
         reason = "trail"
@@ -1212,11 +1215,15 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     saw_brake = bool(getattr(latch, "_sm_saw_brake", False))
     # The raw pedal is the request. The held one can still be the previous
     # word for a tenth, and that tenth must not keep a throttle mark up.
-    if raw.bound and raw.word == "BRAKE":
-        candidate = "BRAKE"
-    elif raw.bound and raw.word == "LIFT":
-        # Walk a firm mark down before the word changes, so it does not jump.
-        candidate = "LIFT" if prev_mark is None or prev_mark > -0.42 else "BRAKE"
+    if raw.bound and raw.word in ("BRAKE", "LIFT"):
+        # The trail was recomputed this frame. A latched firm mark must not
+        # outlive it, and forcing the word to stay BRAKE was the freeze: the
+        # lighter mark was thrown away because it no longer matched BRAKE,
+        # so the word never changed and the mark never moved.
+        candidate = "LIFT" if (raw.safe_mps > 1.0 and not raw.above) or raw.signed > -0.42 else "BRAKE"
+        if phase == "lift":
+            candidate = "LIFT"
+        mark = raw.signed
     elif raw.word == "EASE" or raw.reason == "slide":
         candidate = "EASE"
     elif raw.reason == "clear" and shown_word in ("FULL", "MORE", "GENTLE", "STEADY"):
@@ -1254,7 +1261,20 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     if candidate == shown.word:
         latch._sm_pending = None
         use = mark if _in_word_band(candidate, mark) else shown.signed
+        if raw.bound and mark > shown.signed and mark < -0.05:
+            # Lighter than the latch. Show the new calculation, not the old firm mark.
+            use = mark
+            if not _in_word_band(candidate, use):
+                candidate = "LIFT" if use > -0.42 else "BRAKE"
+                if phase == "lift":
+                    candidate = "LIFT"
         return settle(candidate, use)
+
+    # At the apex speed the word is LIFT on this frame. The dwell keeps
+    # throttle words from flickering. It does not keep BRAKE up after that.
+    if raw.bound and raw.safe_mps > 1.0 and not raw.above and candidate == "LIFT":
+        latch._sm_pending = None
+        return settle("LIFT", mark if -0.42 < mark <= -0.05 else -0.20)
 
     # A stop's first BRAKE, or a slide, can replace a word that has already
     # been up long enough to read. Neither one is allowed to flash.

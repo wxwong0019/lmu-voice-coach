@@ -157,14 +157,19 @@ def test_the_word_does_not_flicker_and_the_mark_does_not_jump():
             if word in BRAKE_WORDS and nxt - start < 0.30 - 1e-4 and nxt_word != "EASE":
                 raise AssertionError(f"{path.name} {word} lasted {nxt - start:.2f}s at t={start:.2f}")
         prev_brake = None
+        prev_word = None
         for sample, state in zip(samples, frames):
             if state is None or sample.in_pits:
                 prev_brake = None
+                prev_word = None
                 continue
             if state.headline in BRAKE_WORDS and prev_brake is not None:
                 jump = abs(state.target_brake - prev_brake)
-                assert jump <= 0.22, (path.name, sample.lap_dist_m, prev_brake, state.target_brake)
+                fall_to_lift = prev_word == "BRAKE" and state.headline == "LIFT"
+                if not fall_to_lift:
+                    assert jump <= 0.22 + 1e-6, (path.name, sample.lap_dist_m, prev_brake, state.target_brake)
             prev_brake = state.target_brake if state.headline in BRAKE_WORDS else None
+            prev_word = state.headline
     assert checked > 1000
 
 
