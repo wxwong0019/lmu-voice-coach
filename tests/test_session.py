@@ -244,3 +244,28 @@ def test_out_lap_and_invalid_lap_do_not_count_and_a_restart_does_not_join_them()
     assert later is None
     assert flushed.reason == "session restarted"
     assert flushed.lap_time_s != 70.0
+
+
+def test_a_lap_counter_tick_in_the_pits_is_not_a_crossing():
+    """The counter can move without the car crossing the line.
+
+    Fuji_v035 does this after a stop: the lap number ticks while the car
+    is sitting still, and that used to publish a second finish 18 s later.
+    """
+    from lmu_voice_coach.trace import LapBuilder
+
+    builder = LapBuilder()
+    _along(builder, start_t=10.0, start_dist=3000.0, n=20, lap=4, last_lap=90.0)
+    crossed = builder.push(
+        sample(t=12.0, lap_dist_m=20.0, lap_number=5, last_lap_time_s=110.0, track_length_m=4000.0)
+    )
+    assert crossed is not None
+    # He drives on. The counter then ticks while he is still mid-lap.
+    _along(builder, start_t=20.0, start_dist=700.0, n=20, lap=5, last_lap=110.0)
+    phantom = builder.push(
+        sample(
+            t=25.0, lap_dist_m=820.0, lap_number=6, last_lap_time_s=110.0,
+            in_pits=True, speed_mps=0.0, track_length_m=4000.0,
+        )
+    )
+    assert phantom is None

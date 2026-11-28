@@ -258,10 +258,13 @@ def pedal_target(
         signed, kind = 0.0, "slide"
     elif real:
         # The brake cannot ask for more longitudinal grip than the circle
-        # has left. A full circle is no brake, not a full one.
+        # has left. A full circle is not a firm brake. It is still the stop:
+        # zero would hide a car that is over the safe speed of a tighter
+        # part, including a first sighting whose yaw is already too fast.
+        # What fits is a light trail, on the brake side.
         signed = -min(demand, long_left) / max(long_max, 1.0)
         if signed > -0.05:
-            signed, kind = 0.0, "grip"
+            signed, kind = -0.16, "brake"
         else:
             kind = "brake"
     elif brake >= BRAKE_IN_USE:
@@ -488,10 +491,30 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     if latch is None or now_t is None:
         return raw
     shown = getattr(latch, "plan_pedal", None)
+    # A computed brake replaces a throttle word at once. The warning has to
+    # show while his foot is still on the power. Waiting the tenth kept MORE
+    # up over a straight that was already too fast.
+    if isinstance(shown, Pedal) and shown.signed > 0.05 and raw.signed < -0.05:
+        latch.plan_pedal = raw
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return raw
     sliding = raw.word == "EASE" or raw.reason == "slide"
     shown_sliding = isinstance(shown, Pedal) and (shown.word == "EASE" or shown.reason == "slide")
     # A circle that has just filled cannot keep showing the firm brake from
     # the frame before. The clip is the pedal now.
+    if (
+        isinstance(shown, Pedal)
+        and shown.signed <= -0.42
+        and raw.word == "LIFT"
+        and -0.42 < raw.signed <= -0.05
+    ):
+        # The circle can only take a trail now. The firm mark does not sit
+        # through the tenth while the tyres are already full.
+        latch.plan_pedal = raw
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return raw
     if (
         isinstance(shown, Pedal)
         and shown.signed <= -0.42
@@ -622,8 +645,10 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
     if straight:
         # Keep the full mark so a tenth of steering on the next frame
         # does not restart the rise from zero.
+        latch._circle_dip_t = None
         return remember(raw, max(0.0, raw.signed), steer_abs)
     if raw.signed <= 0.0 or raw.word == "EASE":
+        latch._circle_dip_t = None
         return remember(raw, 0.0, steer_abs)
 
     prev = float(getattr(latch, "_exit_mark", 0.0) or 0.0)
@@ -636,9 +661,28 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
     dt = max(0.0, min(0.25, now_t - prev_t))
     opening = steer_abs + 0.008 < ref
     ceiling = _exit_ceiling(steer)
-    if opening and raw.signed + 1e-6 < prev:
-        # The wheel is opening and g dipped. Keep the mark.
+    # A one-frame dip in the circle keeps the mark. A corner that stays
+    # loaded does not: the straight's FULL must not still be the target
+    # once the tyres are full. That is the power-on spin.
+    below = raw.signed + 0.15 < prev
+    dip = getattr(latch, "_circle_dip_t", None)
+    if below:
+        if dip is None:
+            latch._circle_dip_t = now_t
+            dip = now_t
+    else:
+        latch._circle_dip_t = None
+        dip = None
+    dip_held = dip is not None and now_t - dip >= SLIDE_HOLD_S
+    if opening and raw.signed + 1e-6 < prev and not dip_held:
+        # The wheel is opening and the circle only dipped. Keep the mark.
         signed = prev
+        ref = steer_abs
+    elif opening and raw.signed + 1e-6 < prev:
+        # Still opening, but the tyres have been short of this mark.
+        # Come down toward the circle. One step stays inside the exit hold,
+        # so a recorded gap cannot look like the mark fell off a cliff.
+        signed = max(raw.signed, prev - min(0.06, EXIT_RAMP_PER_S * max(dt, 0.02)))
         ref = steer_abs
     elif (not opening) and ceiling < prev - 0.08 and raw.signed <= ceiling + 0.02:
         # More lock dropped the steering cap, and the circle agrees. A lateral-g
@@ -649,8 +693,12 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
         signed = min(raw.signed, prev + EXIT_RAMP_PER_S * max(dt, 0.02))
         if opening or steer_abs > ref:
             ref = steer_abs
+    elif dip_held:
+        # Same wheel, and the circle has stayed below the mark. Follow it.
+        signed = raw.signed
+        if steer_abs > ref:
+            ref = steer_abs
     else:
-        # Same wheel, less circle. A slide is what returns the mark to centre.
         signed = prev
         if steer_abs > ref:
             ref = steer_abs

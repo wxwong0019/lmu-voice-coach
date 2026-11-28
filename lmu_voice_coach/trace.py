@@ -280,13 +280,12 @@ class LapBuilder:
                 self.prev_dist > sample.track_length_m * 0.50
                 and sample.lap_dist_m < self.prev_dist - sample.track_length_m * 0.25
             )
-            lap_changed = (
-                self.prev_lap is not None
-                and sample.lap_number != self.prev_lap
-                and sample.lap_number != 0
-            )
+            # The lap counter can tick in the pits, or after a tow, without
+            # the car crossing the line. That is not a finish. The wrap is
+            # the crossing. A counter change in the same second is the same
+            # one, so it must not close a second time.
             same = self.closed_t is not None and sample.t - self.closed_t < SAME_CROSSING_S
-            if (wrapped or lap_changed) and not same:
+            if wrapped and not same:
                 finished = self._close(sample)
                 self.closed_t = sample.t
                 self.reset_lap()

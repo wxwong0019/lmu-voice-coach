@@ -212,6 +212,13 @@ def test_live_yaw_is_a_curve_input_on_a_first_sighting():
     locked = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.05, front_slip=2.0, **common)
     assert locked.word == "BRAKE"
     assert locked.signed < 0
+    # Same bend, but lateral g has already filled the circle. A firm brake
+    # does not fit. Silence would hide the overspeed. The trail stays.
+    loaded = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.60, front_slip=0.3, **common)
+    assert loaded.word == "LIFT"
+    assert loaded.signed < -0.05
+    assert loaded.signed > -0.42
+    assert loaded.reason != "slide"
     # Sweeper: 180 km/h, yaw 0.10. The radius still holds it.
     sweeper = pedal_target(speed_mps=50.0, yaw_rate=0.10, lat_g=1.0, **common)
     assert sweeper.word != "BRAKE"
@@ -316,6 +323,31 @@ def test_off_track_slides_and_throttle_on_every_recording():
                     path.name, sample.t, sample.lap_dist_m, state.headline,
                 )
     assert checked > 1000
+
+
+def test_a_loaded_corner_does_not_keep_the_straights_full_throttle():
+    """FULL from a light moment must not survive once the tyres stay full.
+
+    A single dip keeps the mark. A corner that stays loaded follows the circle,
+    so the card cannot invite power while the rear is already working.
+    """
+    from lmu_voice_coach.hud import CueLatch, hud_state
+
+    latch = CueLatch()
+    base = dict(
+        speed_mps=40.0, lap_dist_m=1600.0, length_m=4536.0, brake=0.0, points=[],
+        yaw_rate=0.12, rear_slip=1.2, throttle=0.4, latch=latch,
+        lat_limit_g=1.55, decel_g=1.65,
+    )
+    first = hud_state(steer=0.20, lat_g=0.30, now_t=5.0, **base)
+    assert first.headline == "FULL"
+    held = hud_state(steer=0.20, lat_g=1.20, now_t=5.04, **base)
+    assert held.headline == "FULL"
+    # The pedal hold waits a tenth after the circle has already given up the mark.
+    hud_state(steer=0.20, lat_g=1.20, now_t=5.20, **base)
+    settled = hud_state(steer=0.20, lat_g=1.20, now_t=5.40, **base)
+    assert settled.headline != "FULL"
+    assert settled.target_throttle < 0.72
 
 
 def test_a_one_frame_g_dip_cannot_become_full():
@@ -439,9 +471,12 @@ def test_v036_straight_brake_clip_lift_and_exits():
                 and steer > 0.08
                 and state.target_brake == 0.0
             )
-            if unwinding and state.target_throttle > 0.0 and prev_mark is not None:
-                assert state.target_throttle + 0.08 >= prev_mark, (
-                    path.name, sample.t, sample.lap_dist_m, prev_mark, state.target_throttle,
+            # Opening the wheel does not throw the mark away. One hysteresis
+            # release toward the circle is about a tenth. A loaded corner may
+            # step further, because FULL on a full circle is the power-on spin.
+            if unwinding and abs(sample.lat_g) < 0.55 and state.target_throttle > 0.0 and prev_mark is not None:
+                assert state.target_throttle + 0.15 >= prev_mark, (
+                    path.name, sample.t, sample.lap_dist_m, prev_mark, state.target_throttle, sample.lat_g,
                 )
                 in_exit = True
                 exit_drop += prev_steer - steer
