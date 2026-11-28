@@ -651,15 +651,13 @@ def pedal_target(
         # straight wheel does not stay at a full stop once little speed is left.
         if safe > 1.0 and speed_mps > safe:
             signed = max(signed, _speed_left_mark(speed_mps, safe))
-        decel_cap = long_max
-        decel_cap = _braking_decel(long_max, share, 0.0 if curve is None else curve.peak_decel)
         if (
             phase == "brake"
             and brake >= BRAKE_IN_USE
             and safe > 0.0
             and speed_mps <= safe
             and not _slower_stop_still_ahead(
-                speed_mps, dist_m, length_m, curve, decel_cap, lat_limit, share,
+                speed_mps, dist_m, length_m, curve, long_max, share, lat_limit,
             )
         ):
             # Already at the corner speed, still on the brakes, and no slower
@@ -700,7 +698,7 @@ def pedal_target(
     return Pedal(signed, word, reason, above, real, distance, safe, drop_firm, bound)
 
 
-def _slower_stop_still_ahead(speed, dist, length, curve, decel, lat_limit, share) -> bool:
+def _slower_stop_still_ahead(speed, dist, length, curve, long_max, share, lat_limit) -> bool:
     """A stop in front of the car still wants a lower speed.
 
     The apex just passed can already be at its own target while the car is
@@ -709,7 +707,7 @@ def _slower_stop_still_ahead(speed, dist, length, curve, decel, lat_limit, share
     """
     if curve is None or length <= 0:
         return False
-    for apex_dist, apex_speed, entry_speed, apex_decel in curve.apexes:
+    for apex_dist, apex_speed, _entry_speed, apex_decel in curve.apexes:
         if apex_decel < 4.0:
             continue
         ahead = (apex_dist - dist) % length
@@ -719,11 +717,8 @@ def _slower_stop_still_ahead(speed, dist, length, curve, decel, lat_limit, share
         target = apex_speed if safe is None else min(apex_speed, safe)
         if speed <= target + 1.0:
             continue
-        used = min(decel, apex_decel)
-        gap = _stopping_distance(entry_speed, target, used)
-        if speed > entry_speed + 1.0 and entry_speed > target + 12.0:
-            gap += _stopping_distance(speed, entry_speed, decel)
-        gap += speed * REACTION_LEAD_S
+        held = _braking_decel(long_max, share, apex_decel)
+        gap = _stopping_distance(speed, target, held) + speed * REACTION_LEAD_S
         if 8.0 <= ahead <= gap:
             return True
     return False
@@ -732,9 +727,9 @@ def _slower_stop_still_ahead(speed, dist, length, curve, decel, lat_limit, share
 def _braking_decel(long_max: float, share: float, peak: float) -> float:
     """Metres per second squared for the brake point.
 
-    The class figure is the cap. Aggression scales the peak this car has
-    actually held, so a higher setting puts the point later and a lower one
-    keeps it conservative. With no measured peak yet, the class times the
+    ``peak`` is the decel this stop held, not the hardest moment on the lap.
+    The class figure is the cap. Aggression scales it, so a higher setting
+    puts the point later. With nothing measured, the class times the
     aggression is the whole decel.
     """
     class_cap = long_max / max(share, 0.5)
@@ -857,11 +852,14 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
                 if ahead >= 3.0:
                     consider(max(ahead, step), target)
                 continue
-            # The distance is from the speed he has now, at the hardest stop
-            # this car has held, and never above the class budget. A stored
-            # entry speed does not set it, so a slower lap gets a shorter gap
-            # and a faster lap a longer one. The reaction is only added on top.
-            held = _braking_decel(long_max, share, curve.peak_decel)
+            # The distance is from the speed he has now, at the decel this
+            # stop actually held. The single hardest third of a second on the
+            # lap is a different corner: using it here put the call after the
+            # pedal. Aggression scales that decel and the class caps it. A
+            # slower lap is a shorter gap because the speed is lower. The
+            # reaction is only added on top. The stop's own average already
+            # includes the time the brake takes to build.
+            held = _braking_decel(long_max, share, apex_decel)
             gap = _stopping_distance(speed, target, held) + lead
             pedal_down = brake >= BRAKE_IN_USE
             # Slowing during the stop shortens the distance he still needs.
@@ -1118,16 +1116,21 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     else:
         want = "" if held.word in ("BRAKE", "LIFT") else held.word
 
-    if phase == "lift" and want == "BRAKE":
+    saw_brake = bool(getattr(latch, "_sm_saw_brake", False))
+    # A light mark while he is still above that target is not the release.
+    # Showing it, then refusing to go back to BRAKE, hid the next stop.
+    if want == "LIFT" and not saw_brake and held.above:
+        if shown_word not in ("BRAKE", "LIFT"):
+            want = shown_word
+            mark = prev_mark if isinstance(prev_mark, float) and prev_mark > -0.05 else 0.0
+    if phase == "lift" and want == "BRAKE" and saw_brake:
+        # Already trailed off this stop. Do not go back to a firm brake.
         want = "LIFT"
         mark = max(mark, -0.40)
 
-    # A straight that the circle calls FULL should not keep MORE up.
-    if shown_word in ("MORE", "GENTLE", "STEADY") and want == "FULL":
-        immediate = True
-    else:
-        immediate = False
-    immediate = immediate or prev_t is None or (
+    # FULL does not cut MORE off after one frame. A word has to last long
+    # enough to read. The mark can still be walking toward full.
+    immediate = prev_t is None or (
         phase == "out"
         and want == "BRAKE"
         and held.bound
@@ -1173,10 +1176,12 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
 
     if want == "BRAKE":
         phase = "brake"
+        latch._sm_saw_brake = True
     elif want == "LIFT":
         phase = "lift"
     else:
         phase = "out"
+        latch._sm_saw_brake = False
 
     if want == "BRAKE" and mark > -0.42:
         mark = -0.42

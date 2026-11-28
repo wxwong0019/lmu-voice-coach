@@ -132,7 +132,7 @@ def test_a_passed_fast_apex_does_not_lift_a_slower_stop_still_ahead():
     ]
     curve.peak_decel = 16.0
     call = pedal_target(
-        speed_mps=38.0, dist_m=2735.0, length_m=4536.0, curve=curve,
+        speed_mps=40.0, dist_m=2755.0, length_m=4536.0, curve=curve,
         brake=0.5, lat_g=0.05, slip=0.2, steer=0.0, throttle=0.0,
         off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65,
     )
