@@ -58,17 +58,21 @@ def test_phases_count_down_then_brake_then_throttle():
 def test_brake_target_drops_to_zero_once_slow_enough():
     stopped = hud_state(speed_mps=20, lap_dist_m=530, length_m=4000, brake=0.6, points=[_point()])
     assert stopped.target_brake == 0.0
+    assert stopped.target_throttle == 0.0
     assert stopped.show_brake_bar is False
-    assert stopped.show_pedal
-    assert stopped.target_brake == 0.0 or stopped.headline in ("GENTLE", "MORE", "FULL", "STEADY")
+    # The stop is over and the pedal is still down. That is blank, not STEADY.
+    assert stopped.headline == ""
+    assert stopped.show_pedal is False
     crawling = hud_state(
         speed_mps=7.0, lap_dist_m=530, length_m=4000, brake=0.4,
         points=[CuePoint("T1", 500, 560, 600, target_mps=5.0, entry_mps=20, peak_brake=0.9)],
     )
     assert crawling.target_brake == 0.0
     done = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0.2, points=[_point()])
-    assert done.phase == "throttle"
+    assert done.headline == ""
+    assert done.phase == "neutral"
     assert done.target_brake == 0.0
+    assert done.target_throttle == 0.0
     assert done.show_brake_bar is False
 
 

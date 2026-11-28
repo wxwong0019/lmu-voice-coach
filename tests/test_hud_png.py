@@ -196,8 +196,10 @@ def test_each_hud_state_renders(tmp_path: Path):
         with Image.open(path) as image:
             assert image.size[1] == 200
             assert image.size[0] >= 640
-            # The card is not a blank rectangle: headline pixels differ from the panel.
-            assert image.getpixel((200, 50)) != image.getpixel((40, 140))
+            # The card is not a blank rectangle. A quiet word still draws the speed.
+            panel = (20, 24, 31)
+            ink = [image.getpixel((x, y)) for x in range(36, 220) for y in range(30, 80)]
+            assert any(pixel != panel for pixel in ink)
 
 
 def _green_pixels(image: Image.Image) -> list[tuple[int, int]]:

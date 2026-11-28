@@ -304,6 +304,20 @@ class Engine:
             self.session._hud_points = learned
         pro = self.store.get_pro(track, car) if self.settings.reference_mode == "pro" else None
         loaded = pro if pro is not None else self.store.get_best(track, car)
+        if saved_curve is None and loaded is not None:
+            # best_laps.json is the lap they already drove. Build the brake map
+            # from it once, so the first start of this version is not blank.
+            from .hud import CLASS_G, car_class
+            from .plan import curve_from_trace
+
+            trace, lap_time = loaded
+            seeded = curve_from_trace(trace, CLASS_G[car_class(car)][1] * 9.81)
+            if seeded is not None:
+                seeded.best_time = lap_time
+                saved_curve = seeded
+                self.session._speed_curve = seeded
+                if getattr(self.store, "_curves_readable", True):
+                    self.store.save_curve(track, car, seeded)
         if loaded is None:
             if saved_curve is not None or learned:
                 self.session.status_note = "Corners from the last session on this track."

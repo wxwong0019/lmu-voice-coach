@@ -376,7 +376,9 @@ def hud_state(
     if latch is not None and now_t is not None and latch.frame_t == now_t and isinstance(latch.cached, HudState):
         return latch.cached
     share = clamp_aggression(aggression)
-    learned = curve is not None and any(curve.observations)
+    # Apexes alone are a known corner. Dropping them made a saved stop list
+    # invisible until a curvature bin happened to be filled.
+    learned = curve is not None and (any(curve.observations) or bool(getattr(curve, "apexes", None)))
     env = curve if learned else None
     if env is None and points and length_m > 100:
         env = curve_from_points(points, length_m, max(0.8, lat_limit_g) * 9.81)
@@ -430,8 +432,8 @@ def hud_state(
             if latch is not None:
                 latch.plan_pedal = shown
         elif shown.signed > 0.0 and brake >= 0.08:
-            word, reason = _label(0.0, "coast", False, shown.above, shown.distance_m)
-            shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
+            # The pedal is down. Do not rename a throttle mark to STEADY.
+            shown = Pedal(0.0, "", "", shown.above, False, shown.distance_m, shown.safe_mps)
             if latch is not None:
                 latch.plan_pedal = shown
         elif (

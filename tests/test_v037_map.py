@@ -102,6 +102,128 @@ def test_trail_falls_with_the_wheel_and_is_gone_at_apex_lock():
     assert loaded > -0.42
 
 
+def test_a_bad_number_does_not_drop_the_map_or_crash(tmp_path):
+    store = Store(tmp_path)
+    store.save_curve("Fuji Speedway", "Garage 59 2026 #10:LM", _stop_curve())
+    path = tmp_path / "speed_curves.json"
+    raw = path.read_text(encoding="utf-8")
+    broken = raw.replace("0.02", "\"nope\"", 1)
+    path.write_text(broken, encoding="utf-8")
+    loaded = Store(tmp_path).get_curve("Fuji Speedway", "Garage 59 2026 #10:LM")
+    assert loaded is not None
+    assert loaded.apexes
+
+
+def test_a_non_stop_does_not_erase_a_stored_stop():
+    from lmu_voice_coach.plan import _install_apexes
+
+    curve = _stop_curve()
+    _install_apexes(curve, [(742.0, 30.0, 30.0, 0.0)], authoritative=True)
+    assert curve.apexes[0][3] >= 4.0
+
+
+def test_the_card_brakes_from_apexes_alone():
+    from lmu_voice_coach.hud import hud_state
+
+    curve = SpeedCurve(length_m=4536.0)
+    curve.apexes = [(740.0, 18.0, 70.0, 14.0)]
+    curve.peak_decel = 16.0
+    state = hud_state(
+        speed_mps=70, lap_dist_m=560, length_m=4536, brake=0.0, points=[],
+        steer=0.0, lat_g=0.1, throttle=1.0, now_t=1.0,
+        aggression=0.95, lat_limit_g=1.55, decel_g=1.65, curve=curve,
+    )
+    assert state.headline == "BRAKE"
+    assert state.target_brake > 0.4
+
+
+def test_a_gentle_stop_is_called_where_it_starts_and_not_early():
+    curve = SpeedCurve(length_m=4536.0)
+    # 70 to 20 m/s at 5 m/s² starts about 450 m out. The old window was ~300 m,
+    # so this call never arrived.
+    curve.apexes = [(1000.0, 20.0, 70.0, 5.0)]
+    curve.peak_decel = 16.0
+    common = dict(
+        speed_mps=70.0, length_m=4536.0, curve=curve, brake=0.0, lat_g=0.1,
+        slip=0.2, steer=0.0, throttle=1.0, off_track=False, aggression=0.95,
+        lat_limit_g=1.55, decel_g=1.65,
+    )
+    early = pedal_target(dist_m=400.0, **common)
+    at_the_point = pedal_target(dist_m=560.0, **common)
+    assert early.word == ""
+    assert at_the_point.word == "BRAKE"
+
+
+def test_the_trail_follows_the_circle_when_the_tyre_is_loaded():
+    # Lateral g has not used the whole circle. The mark stays a firm brake.
+    # A fixed cap at 1.32 g used to snap this to a light trail.
+    firm = _trail_mark(long_left=8.0, long_max=15.0, steer=0.11, lat_g=1.40)
+    assert firm <= -0.42
+
+
+def test_a_pedal_already_down_is_not_steady():
+    curve = _stop_curve()
+    # Well before the stop, already on the brakes. Not a throttle word, not STEADY.
+    early = pedal_target(
+        speed_mps=70.0, dist_m=200.0, length_m=4536.0, curve=curve,
+        brake=0.6, lat_g=0.1, slip=0.2, steer=0.0, throttle=0.0,
+        off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65,
+    )
+    assert early.word == ""
+
+
+def test_an_unseen_slide_is_still_ease_and_a_known_exit_still_has_throttle():
+    slide = pedal_target(
+        speed_mps=40.0, dist_m=2600.0, length_m=4536.0, curve=None,
+        brake=0.0, lat_g=0.4, slip=4.0, steer=0.2, yaw_rate=0.8, throttle=0.7,
+        off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65,
+    )
+    assert slide.word == "EASE"
+    curve = _stop_curve()
+    # Just past the apex, wheel opening, pedal up. The exit is known.
+    exit_ = pedal_target(
+        speed_mps=24.0, dist_m=820.0, length_m=4536.0, curve=curve,
+        brake=0.0, lat_g=0.4, slip=0.3, steer=0.2, throttle=0.4,
+        off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65,
+    )
+    assert exit_.word in ("GENTLE", "MORE", "FULL")
+
+
+def test_an_old_best_lap_seeds_the_map(tmp_path):
+    from lmu_voice_coach.engine import Engine
+    from lmu_voice_coach.trace import trace_from_samples
+
+    samples = []
+    dist = 0.0
+    clock = 0.0
+    speed = 60.0
+    while dist < 4000.0:
+        braking = 700.0 <= dist <= 980.0
+        if braking:
+            speed = max(18.0, speed - 1.5)
+        elif dist > 980.0:
+            speed = min(55.0, speed + 0.5)
+        else:
+            speed = 60.0
+        samples.append(sample(
+            t=clock, lap_dist_m=dist, track_length_m=4000.0, speed_mps=speed,
+            brake=0.85 if braking else 0.0, throttle=0.0 if braking else 1.0,
+            x=dist, z=0.0, track="Fuji Speedway", car="Test Car",
+        ))
+        clock += 2.0 / max(speed, 1.0)
+        dist += 2.0
+    trace = trace_from_samples(samples)
+    assert trace is not None
+    store = Store(tmp_path)
+    store.save_best(trace, clock)
+    engine = Engine(Store(tmp_path), Settings(), speaker=object())
+    engine._ensure_reference("Fuji Speedway", "Test Car")
+    curve = engine.session._speed_curve
+    assert curve is not None and any(row[3] >= 4.0 for row in curve.apexes)
+    again = Store(tmp_path).get_curve("Fuji Speedway", "Test Car")
+    assert again is not None and again.apexes
+
+
 def test_an_unseen_straight_is_not_full_or_steady():
     quiet = pedal_target(
         speed_mps=60.0, dist_m=2600.0, length_m=4536.0, curve=None,

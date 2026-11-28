@@ -75,7 +75,10 @@ class Store:
         raw = self._curves.get(self.key(track, car))
         if not isinstance(raw, dict):
             return None
-        return curve_from_json(raw)
+        try:
+            return curve_from_json(raw)
+        except (TypeError, ValueError):
+            return None
 
     def save_curve(self, track: str, car: str, curve) -> None:
         """Write the map for this car. Other cars in the file stay put."""

@@ -284,19 +284,26 @@ def _apex_near(curve: SpeedCurve, dist_a: float, dist_b: float) -> bool:
 
 
 def _install_apexes(curve: SpeedCurve, apexes, *, authoritative: bool) -> None:
-    """Keep a real stop. A partial lap fills a gap. It does not replace the best one."""
+    """Keep a real stop. A partial lap fills a gap. It does not replace the best one.
+
+    A slow sample that was not a stop used to take the place of the stop already
+    stored. The next lap then had no brake point there.
+    """
+    real = [row for row in apexes if len(row) >= 4 and row[3] >= 4.0]
     if authoritative:
         kept = []
         for old in curve.apexes:
-            if any(_apex_near(curve, old[0], new[0]) for new in apexes):
+            if any(_apex_near(curve, old[0], new[0]) for new in real):
+                # A newer real stop at this corner replaces whatever was stored.
                 continue
             kept.append(old)
-        kept.extend(apexes)
+        for new in real:
+            if any(_apex_near(curve, new[0], old[0]) for old in kept):
+                continue
+            kept.append(new)
         curve.apexes = kept
         return
-    for new in apexes:
-        if new[3] < 4.0:
-            continue
+    for new in real:
         if any(_apex_near(curve, new[0], old[0]) for old in curve.apexes):
             continue
         curve.apexes.append(new)
@@ -326,16 +333,29 @@ def curve_to_json(curve: SpeedCurve) -> dict:
     }
 
 
-def curve_from_json(raw: dict) -> SpeedCurve | None:
-    """A stored map, ready to learn the new session on top. Empty input is nothing."""
-    if not isinstance(raw, dict):
-        return None
+def _finite(value, low: float, high: float) -> float | None:
     try:
-        length = float(raw.get("length_m") or 0.0)
-        bin_m = float(raw.get("bin_m") or BIN_M)
+        number = float(value)
     except (TypeError, ValueError):
         return None
-    if length <= 100 or bin_m <= 0:
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    if number < low or number > high:
+        return None
+    return number
+
+
+def curve_from_json(raw: dict) -> SpeedCurve | None:
+    """A stored map, ready to learn the new session on top. Empty input is nothing.
+
+    One bad number is skipped. It must not take the session down, and a tiny
+    bin size must not try to allocate the whole lap as millions of buckets.
+    """
+    if not isinstance(raw, dict):
+        return None
+    length = _finite(raw.get("length_m"), 100.0, 20000.0)
+    bin_m = _finite(raw.get("bin_m") or BIN_M, 1.0, 25.0)
+    if length is None or bin_m is None:
         return None
     curve = SpeedCurve(length_m=length, bin_m=bin_m)
     curve._grow()
@@ -344,26 +364,89 @@ def curve_from_json(raw: dict) -> SpeedCurve | None:
         for index, bucket in enumerate(observations):
             if index >= len(curve.observations) or not isinstance(bucket, list):
                 continue
-            curve.observations[index] = [float(value) for value in bucket[:9]]
+            kept = []
+            for value in bucket[:9]:
+                number = _finite(value, 0.0, 1.0)
+                if number is not None and number > 0.0:
+                    kept.append(number)
+            curve.observations[index] = kept
     apexes = []
     for row in raw.get("apexes") or []:
         if not isinstance(row, (list, tuple)) or len(row) < 4:
             continue
-        try:
-            apexes.append((float(row[0]), float(row[1]), float(row[2]), float(row[3])))
-        except (TypeError, ValueError):
+        dist = _finite(row[0], 0.0, length)
+        apex_speed = _finite(row[1], 3.0, 120.0)
+        entry_speed = _finite(row[2], 3.0, 120.0)
+        decel = _finite(row[3], 0.0, 40.0)
+        if None in (dist, apex_speed, entry_speed, decel):
             continue
+        apexes.append((dist, apex_speed, entry_speed, decel))
     curve.apexes = apexes
-    try:
-        curve.peak_decel = float(raw.get("peak_decel") or 0.0)
-    except (TypeError, ValueError):
-        curve.peak_decel = 0.0
+    peak = _finite(raw.get("peak_decel") or 0.0, 0.0, 40.0)
+    curve.peak_decel = 0.0 if peak is None else peak
     best = raw.get("best_time")
-    try:
-        curve.best_time = None if best is None else float(best)
-    except (TypeError, ValueError):
+    if best is None:
         curve.best_time = None
+    else:
+        parsed = _finite(best, 40.0, 600.0)
+        curve.best_time = parsed
     # seen and stop_seen stay 0 so this session's samples are learned on top.
+    if not apexes and not any(curve.observations):
+        return None
+    return curve
+
+
+def curve_from_trace(trace, lat_limit: float) -> SpeedCurve | None:
+    """The map implied by a best lap saved before the map itself was stored.
+
+    Older sessions wrote best_laps.json and not the corners. The first start
+    of this version would otherwise treat that car as new.
+    """
+    from .models import Sample
+
+    count = trace.bin_count()
+    if count < 40 or trace.track_length_m <= 100 or getattr(trace, "coverage", 0.0) < 0.5:
+        return None
+    samples = []
+    clock = 0.0
+    previous = 0.0
+    for index in range(count):
+        speed = max(float(trace.speed[index]), 0.5)
+        dist = float(trace.dist_of(index))
+        if index:
+            step = (dist - previous) % trace.track_length_m
+            clock += step / speed
+        previous = dist
+        samples.append(Sample(
+            t=clock,
+            lap_dist_m=dist,
+            track_length_m=float(trace.track_length_m),
+            speed_mps=speed,
+            throttle=float(trace.throttle[index]),
+            brake=float(trace.brake[index]),
+            steering=float(trace.steer[index]),
+            gear=3,
+            rpm=0.0,
+            lap_number=1,
+            sector=0,
+            in_pits=False,
+            last_lap_time_s=0.0,
+            best_lap_time_s=0.0,
+            lap_invalid=False,
+            track=trace.track,
+            car=trace.car,
+            x=float(trace.x[index]),
+            z=float(trace.z[index]),
+            lateral_m=float(trace.lateral[index]),
+        ))
+    curve = learn_curve(None, samples, lat_limit)
+    curve = learn_stops(curve, samples)
+    if len(curve.stop_buf) >= 40:
+        _finish_lap(curve, curve.stop_buf)
+        curve.stop_buf = []
+        curve.stop_seen = 0
+    if not any(row[3] >= 4.0 for row in curve.apexes) and not any(curve.observations):
+        return None
     return curve
 
 
@@ -551,7 +634,8 @@ def pedal_target(
         signed = _trail_mark(long_left, long_max, steer, lat_g)
         straight = abs(steer) < 0.08 and abs(lat_g) < 0.50
         if phase == "ready" and brake >= BRAKE_IN_USE:
-            signed, kind = 0.0, "coast"
+            # He is already on the pedal. STEADY here was the snap.
+            signed, kind = 0.0, "clear"
         elif phase == "ready" and long_left >= 0.08 * long_max:
             signed, kind = -0.32, "ready"
         elif straight and -0.42 < signed <= -0.05:
@@ -572,12 +656,10 @@ def pedal_target(
         # Nothing learned in the brake lookahead. A straight FULL, or STEADY
         # because the pedal is down, would be a guess about that corner.
         signed, kind = 0.0, "clear"
-    elif brake >= BRAKE_IN_USE and (abs(steer) >= 0.12 or abs(lat_g) >= 0.8):
-        # The trail already ran out with the wheel. STEADY here was the snap
-        # when the stop was dropped while the pedal was still down.
-        signed, kind = 0.0, "clear"
     elif brake >= BRAKE_IN_USE:
-        signed, kind = 0.0, "coast"
+        # The pedal is down and this is not the stop. STEADY was that snap:
+        # the mark sat in the centre while his foot was still on the brake.
+        signed, kind = 0.0, "clear"
     else:
         circle_frac = long_left / max(corner_budget, 1.0)
         signed = min(1.0, circle_frac, _exit_ceiling(steer))
@@ -599,15 +681,16 @@ def _trail_mark(long_left: float, long_max: float, steer: float, lat_g: float) -
     """Brake left after the brake point. 0 is nothing, -1 is a full stop.
 
     The circle is what lateral g has not used. The wheel takes the rest:
-    full at a straight wheel, nothing at apex lock. A loaded tyre cannot
-    still be a firm BRAKE.
+    full at a straight wheel, nothing at apex lock.
     """
+    # Lateral g is already out of long_left. A second cap on lat_g snapped the mark.
+    del lat_g
     circle = long_left / max(long_max, 1.0)
     wheel = max(0.0, 1.0 - abs(steer) / APEX_STEER)
-    signed = -min(1.0, max(0.0, circle), wheel)
-    if abs(lat_g) >= 1.32 and signed < -0.28:
-        signed = -0.28
-    return signed
+    # Both spend the same grip. The mark is whatever is left, so it falls as
+    # the wheel turns and as lateral g rises. A step at one lateral-g value
+    # snapped a firm brake to a fixed trail and then jumped back.
+    return -min(1.0, max(0.0, circle), wheel)
 
 
 def _road_known(curve: SpeedCurve | None, dist_m: float, length_m: float) -> bool:
@@ -638,7 +721,10 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
     if curve is not None and curve.peak_decel > 1.0:
         decel = min(long_max, curve.peak_decel)
     step = curve.bin_m if curve is not None else BIN_M
-    look = min(450.0, _stopping_distance(speed, 0.0, decel) + speed * 2.0)
+    # A gentle stop starts further out than the distance to halt at peak decel.
+    # That shorter window hid the point, so a known corner stayed STEADY while
+    # he was already on the brakes. The gap test below is what places the call.
+    look = 600.0
     lead = speed * REACTION_LEAD_S
     best_slack = None
     best = ("none", 0.0, 0.0, 0.0)
