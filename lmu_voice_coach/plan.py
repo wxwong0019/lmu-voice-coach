@@ -23,6 +23,9 @@ KAPPA_MAX = 0.045
 MIN_GAP_MPS = 4.0
 # Below this required deceleration the bend is not worth a brake word.
 MIN_DECEL = 1.6
+# The brake word is this long before the point where peak decel must begin.
+# It is a reaction, not a second way of moving the point down the straight.
+REACTION_LEAD_S = 0.25
 # The pedal has to leave its current value by this much, and stay there.
 HYSTERESIS = 0.10
 HYSTERESIS_S = 0.12
@@ -54,6 +57,12 @@ class SpeedCurve:
     seen: int = 0
     last_dist: float | None = None
     recent: list = field(default_factory=list)
+    # Best lap so far: where it was slowest, and the hardest stop he has held.
+    apexes: list = field(default_factory=list)
+    peak_decel: float = 0.0
+    best_time: float | None = None
+    stop_seen: int = 0
+    stop_buf: list = field(default_factory=list)
 
     def bins(self) -> int:
         if self.length_m <= 0:
@@ -171,6 +180,95 @@ def learn_curve(curve: SpeedCurve | None, samples, lat_limit: float) -> SpeedCur
     return curve
 
 
+def learn_stops(curve: SpeedCurve | None, samples) -> SpeedCurve:
+    """Remember the best lap's apex speeds, and how hard he can actually stop.
+
+    The brake point is that decel aimed at those speeds. A slower lap does not
+    replace the best one, and a one-frame spike is not the decel.
+    """
+    if curve is None:
+        curve = SpeedCurve(length_m=0.0)
+    if not samples:
+        return curve
+    # The lap builder drops its list when a lap closes. Finish the copy we kept.
+    if curve.stop_seen > len(samples):
+        _finish_lap(curve, curve.stop_buf)
+        curve.stop_buf = []
+        curve.stop_seen = 0
+    cursor = curve.stop_seen
+    while cursor < len(samples):
+        item = samples[cursor]
+        if curve.stop_buf and item.lap_dist_m < curve.stop_buf[-1].lap_dist_m - 400.0:
+            _finish_lap(curve, curve.stop_buf)
+            curve.stop_buf = []
+        if item.track_length_m > 100:
+            curve.stop_buf.append(item)
+        cursor += 1
+    curve.stop_seen = len(samples)
+    return curve
+
+
+def _finish_lap(curve: SpeedCurve, lap) -> None:
+    if len(lap) < 40:
+        return
+    peak = _sustained_decel(lap)
+    if peak > curve.peak_decel:
+        curve.peak_decel = peak
+    apexes = _lap_apexes(lap)
+    duration = lap[-1].t - lap[0].t
+    pits = sum(1 for sample in lap if sample.in_pits) / len(lap)
+    moving = sum(1 for sample in lap if sample.speed_mps > 20.0) / len(lap)
+    qualifying = 80.0 < duration < 200.0 and pits < 0.20 and moving > 0.70
+    if qualifying and (curve.best_time is None or duration < curve.best_time - 0.05):
+        curve.best_time = duration
+        curve.apexes = apexes
+        return
+    # Until a full lap has counted, the corners already driven are the target.
+    if curve.best_time is None and apexes:
+        curve.apexes = apexes
+
+
+def _sustained_decel(lap) -> float:
+    """The hardest stop held for about a third of a second, in m/s²."""
+    peak = 0.0
+    last = len(lap) - 1
+    for index, sample in enumerate(lap):
+        if sample.in_pits or sample.brake < 0.20 or sample.speed_mps < 15.0:
+            continue
+        cursor = index
+        while cursor < last and lap[cursor].t < sample.t + 0.30:
+            cursor += 1
+        dt = lap[cursor].t - sample.t
+        if dt < 0.22:
+            continue
+        decel = (sample.speed_mps - lap[cursor].speed_mps) / dt
+        if decel > peak:
+            peak = decel
+    return peak
+
+
+def _lap_apexes(lap) -> list:
+    """The slow point of each stop, not the speed he carried on the way in."""
+    found = []
+    for index in range(8, len(lap) - 8):
+        sample = lap[index]
+        if sample.in_pits or sample.speed_mps < 3.0:
+            continue
+        if sample.speed_mps > lap[index - 1].speed_mps or sample.speed_mps > lap[index + 1].speed_mps:
+            continue
+        if any(lap[other].speed_mps < sample.speed_mps - 0.4 for other in range(index - 8, index + 9) if other != index):
+            continue
+        earlier = lap[max(0, index - 140):index]
+        if not earlier or max(item.speed_mps for item in earlier) - sample.speed_mps < 8.0:
+            continue
+        if found and 0 <= sample.lap_dist_m - found[-1][0] < 70.0:
+            if sample.speed_mps < found[-1][1]:
+                found[-1] = (sample.lap_dist_m, sample.speed_mps)
+            continue
+        found.append((sample.lap_dist_m, sample.speed_mps))
+    return found
+
+
 def _slipped(sample) -> bool:
     return abs(getattr(sample, "rear_slip", 0.0) or 0.0) > 3.5
 
@@ -199,6 +297,7 @@ class Pedal:
     real_brake: bool
     distance_m: float
     safe_mps: float
+    drop_firm: bool = False
 
 
 def pedal_target(
@@ -245,26 +344,39 @@ def pedal_target(
     else:
         loose = rear_loose
     agree = yaw_agrees(steer, yaw_rate, speed_mps, lat_g) and not loose
-    demand, distance, safe = _binding(
+    phase, demand, distance, safe = _binding(
         speed_mps, dist_m, length_m, curve, lat_limit, share, long_max,
         yaw_rate=yaw_rate if agree else 0.0,
     )
     above = safe > 0.0 and speed_mps > safe + 1.0
-    real = demand >= MIN_DECEL and above and speed_mps > safe + MIN_GAP_MPS
+    real = phase in ("brake", "ready") and above
     push = front_push(steer, yaw_rate, speed_mps, front_slip, slip, lat_g) and real
 
     if off_track or slip > 6.0 or (loose and not push):
         # EASE is the only slide word. The mark stays in the centre.
         signed, kind = 0.0, "slide"
-    elif real:
+    elif phase in ("brake", "ready"):
         # The brake cannot ask for more longitudinal grip than the circle
         # has left. A full circle is not a firm brake. It is still the stop:
         # zero would hide a car that is over the safe speed of a tighter
         # part, including a first sighting whose yaw is already too fast.
         # What fits is a light trail, on the brake side.
         signed = -min(demand, long_left) / max(long_max, 1.0)
-        if signed > -0.05:
+        straight = abs(steer) < 0.08 and abs(lat_g) < 0.50
+        if phase == "ready" and brake >= BRAKE_IN_USE:
+            # He is already on the pedal. The preview would only flicker.
+            signed, kind = 0.0, "coast"
+        elif phase == "ready" and long_left >= 0.08 * long_max:
+            # A short preview, and only while the circle still has a brake in it.
+            signed, kind = -0.32, "ready"
+        elif signed > -0.05:
+            # A full circle is not a firm brake, and it is not STEADY either
+            # while he is still over the safe speed. The trail stays on the
+            # brake side.
             signed, kind = -0.16, "brake"
+        elif straight and signed > -0.42:
+            # Still on the straight, so this is the stop itself, not the trail.
+            signed, kind = -0.55, "brake"
         else:
             kind = "brake"
     elif brake >= BRAKE_IN_USE:
@@ -276,55 +388,100 @@ def pedal_target(
             signed, kind = 0.0, "grip"
         else:
             kind = "go"
-    # READY is the last couple of seconds before the stop. A mild demand
-    # further out is a lift, so the yellow word cannot sit there for a whole straight.
-    label_distance = distance
-    if speed_mps > 1.0 and distance > speed_mps * 2.6 and signed > -0.42:
-        label_distance = 0.0
-    word, reason = _label(signed, kind, real, above, label_distance)
-    return Pedal(signed, word, reason, above, real, label_distance, safe)
+    word, reason = _label(signed, kind, real, above, distance)
+    straight = abs(steer) < 0.08 and abs(lat_g) < 0.50
+    if word == "LIFT" and straight:
+        # LIFT is the trail once the wheel is turning, not a call on the straight.
+        word, signed = "BRAKE", min(signed, -0.50)
+    # Full circle, and this sample is not a stop. A firm mark must not linger.
+    drop_firm = word == "STEADY" and abs(lat_g) >= 1.20 and phase == "none"
+    return Pedal(signed, word, reason, above, real, distance, safe, drop_firm)
+
+
+def _stopping_distance(speed: float, target: float, decel: float) -> float:
+    """Metres of braking at ``decel`` to arrive at ``target``."""
+    if speed <= target or decel < 0.5:
+        return 0.0
+    return (speed * speed - target * target) / (2.0 * decel)
 
 
 def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0):
-    """Strongest deceleration the road ahead still requires, and where.
+    """Where peak decel must begin, and the decel the mark should show now.
 
-    Live yaw is one more sample of the same curve, at the radius the car is
-    on now. It is not stored, and it is not a second brake rule.
+    The word is not 'the average from here is already half the budget'. That
+    fires hundreds of metres early. It is the point at which his decel, capped
+    by the class budget, has to start if he is going to make the target speed.
+    A best-lap apex slower than the curve is the target. Otherwise the curve.
+    Live yaw is the same rule for a corner that has not been learned yet.
     """
     if speed < 8.0 or length <= 0:
-        return 0.0, 0.0, 0.0
+        return "none", 0.0, 0.0, 0.0
+    decel = long_max
+    if curve is not None and curve.peak_decel > 1.0:
+        decel = min(long_max, curve.peak_decel)
     step = curve.bin_m if curve is not None else BIN_M
-    look = min(450.0, (speed * speed) / max(4.0, long_max) + 60.0)
-    best_a = 0.0
-    best_d = 0.0
-    best_v = 0.0
-    # Only the bin under the car. A bin already behind him is the corner he
-    # has left; treating it as 10 m ahead made BRAKE flicker back to FULL.
+    look = min(450.0, _stopping_distance(speed, 0.0, decel) + speed * 2.0)
+    lead = speed * REACTION_LEAD_S
+    best_slack = None
+    best = ("none", 0.0, 0.0, 0.0)
+
+    def consider(travelled: float, target: float) -> None:
+        nonlocal best_slack, best
+        if travelled < 5.0 or target <= 0.0 or speed <= target + MIN_GAP_MPS:
+            return
+        need = _stopping_distance(speed, target, decel)
+        if need < 5.0:
+            return
+        # Positive once the brake point, including the reaction, has arrived.
+        slack = need + lead - travelled
+        if best_slack is not None and slack <= best_slack:
+            return
+        demand = (speed * speed - target * target) / (2.0 * travelled)
+        if demand < MIN_DECEL and slack < 0.0:
+            return
+        best_slack = slack
+        best = ("pending", demand, travelled, target)
+
     if curve is not None:
         here = curve.v_safe(dist, lat_limit, share)
-        if here is not None and speed > here + MIN_GAP_MPS:
-            best_a = (speed * speed - here * here) / (2.0 * step)
-            best_d = step
-            best_v = here
+        if here is not None:
+            consider(step, _target_speed(curve, dist, here))
+        travelled = step
+        while travelled <= look:
+            ahead_dist = (dist + travelled) % length
+            safe = curve.v_safe(ahead_dist, lat_limit, share)
+            if safe is not None:
+                consider(travelled, _target_speed(curve, ahead_dist, safe))
+            travelled += step
+        for apex_dist, apex_speed in curve.apexes:
+            ahead = (apex_dist - dist) % length
+            if ahead > look:
+                continue
+            safe = curve.v_safe(apex_dist, lat_limit, share)
+            target = apex_speed if safe is None else min(apex_speed, safe)
+            consider(max(ahead, step), target)
     live = _yaw_speed(speed, yaw_rate, lat_limit, share)
     if live is not None and speed > live + MIN_GAP_MPS:
         ahead = max(18.0, min(40.0, speed * 0.45))
-        needed = (speed * speed - live * live) / (2.0 * ahead)
-        if needed > best_a:
-            best_a = needed
-            best_d = ahead
-            best_v = live
-    travelled = step
-    while curve is not None and travelled <= look:
-        safe = curve.v_safe((dist + travelled) % length, lat_limit, share)
-        if safe is not None and speed > safe + MIN_GAP_MPS:
-            needed = (speed * speed - safe * safe) / (2.0 * travelled)
-            if needed > best_a:
-                best_a = needed
-                best_d = travelled
-                best_v = safe
-        travelled += step
-    return best_a, best_d, best_v
+        consider(ahead, live)
+    phase, demand, travelled, target = best
+    if phase != "pending":
+        return "none", 0.0, 0.0, 0.0
+    if best_slack is not None and best_slack >= 0.0:
+        return "brake", demand, travelled, target
+    return "none", 0.0, 0.0, 0.0
+
+
+def _target_speed(curve: SpeedCurve, dist_m: float, curve_speed: float) -> float:
+    """Best-lap apex speed where that apex is this bin, otherwise the curve."""
+    target = curve_speed
+    if curve.length_m <= 0:
+        return target
+    for apex_dist, apex_speed in curve.apexes:
+        delta = abs((apex_dist - dist_m + curve.length_m * 0.5) % curve.length_m - curve.length_m * 0.5)
+        if delta <= curve.bin_m and apex_speed < target:
+            target = apex_speed
+    return target
 
 
 def _yaw_speed(speed: float, yaw_rate: float, lat_limit: float, share: float) -> float | None:
@@ -460,13 +617,12 @@ def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -
     """The word is this pedal. READY is a brake target whose point is still ahead."""
     if kind == "slide":
         return "EASE", "slide"
+    if kind == "ready":
+        return "READY", ""
     if signed <= -0.05:
-        # Any brake mark is a brake word. READY is the lighter one, and only
-        # while a real stop is still ahead and the car is above the curve.
+        # READY is only the short preview. A light mark after the brake point is the trail.
         if signed <= -0.42:
             return "BRAKE", ""
-        if real and above and distance > 30.0 and signed <= -0.38:
-            return "READY", ""
         return "LIFT", ""
     if signed >= 0.72:
         return "FULL", ""
@@ -495,6 +651,8 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     # show while his foot is still on the power. Waiting the tenth kept MORE
     # up over a straight that was already too fast.
     if isinstance(shown, Pedal) and shown.signed > 0.05 and raw.signed < -0.05:
+        # A computed brake replaces a throttle word at once. MORE must not
+        # sit on a straight that is already over the safe speed.
         latch.plan_pedal = raw
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
@@ -503,11 +661,17 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     shown_sliding = isinstance(shown, Pedal) and (shown.word == "EASE" or shown.reason == "slide")
     # A circle that has just filled cannot keep showing the firm brake from
     # the frame before. The clip is the pedal now.
+    if isinstance(shown, Pedal) and shown.word == "READY" and raw.word not in ("READY", "BRAKE", "LIFT"):
+        # The preview is over as soon as the stop is no longer coming.
+        latch.plan_pedal = raw
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return raw
     if (
         isinstance(shown, Pedal)
         and shown.signed <= -0.42
         and raw.word == "LIFT"
-        and -0.42 < raw.signed <= -0.05
+        and -0.30 < raw.signed <= -0.05
     ):
         # The circle can only take a trail now. The firm mark does not sit
         # through the tenth while the tyres are already full.
@@ -518,12 +682,9 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     if (
         isinstance(shown, Pedal)
         and shown.signed <= -0.42
-        and -0.05 < raw.signed < 0.14
-        and raw.word in ("STEADY", "EASE")
+        and raw.drop_firm
     ):
-        # The circle just filled, or the stop is over and the car is not
-        # asking for throttle yet. A firm brake cannot stay up. A real
-        # release onto the straight still eases through the hold.
+        # The tyres are full and this is no longer a stop. Drop the firm mark now.
         latch.plan_pedal = raw
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
@@ -590,7 +751,9 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         latch.plan_pending_t = now_t
         return shown
     started = getattr(latch, "plan_pending_t", None)
-    if started is not None and now_t - started >= HYSTERESIS_S:
+    leaving_firm = isinstance(shown, Pedal) and shown.signed <= -0.42 and raw.signed > -0.05
+    wait = 0.28 if leaving_firm else HYSTERESIS_S
+    if started is not None and now_t - started >= wait:
         chosen = _leaving_brake(shown, raw)
         latch.plan_pedal = chosen
         latch.plan_pending_signed = None
@@ -709,6 +872,8 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
 
 
 def _kind(pedal: Pedal) -> str:
+    if pedal.word == "READY":
+        return "ready"
     if pedal.word == "EASE":
         return "slide"
     if pedal.reason == "slide":

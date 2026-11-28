@@ -20,7 +20,7 @@ COLORS = {
 def _state(name: str):
     common = dict(length_m=4000, points=[POINT], learning=False)
     if name == "approach":
-        state = hud_state(speed_mps=50, lap_dist_m=400, brake=0, **common)
+        state = hud_state(speed_mps=50, lap_dist_m=490, brake=0, **common)
         assert state.headline in ("READY", "BRAKE")
         assert state.target_brake > 0
         assert state.target_throttle == 0.0

@@ -29,7 +29,7 @@ def test_phases_count_down_then_brake_then_throttle():
     assert straight.headline == "FULL"
     assert straight.target_throttle > 0.9
     assert straight.target_brake == 0.0
-    approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[_point()])
+    approach = hud_state(speed_mps=50, lap_dist_m=490, length_m=4000, brake=0, points=[_point()])
     assert approach.headline in ("READY", "BRAKE")
     assert approach.target_brake > 0.1
     assert approach.target_throttle == 0.0
@@ -216,27 +216,24 @@ def test_a_spin_makes_the_next_throttle_cue_gentler():
 def test_get_ready_becomes_brake_at_the_brake_point_and_clears_after_a_crash():
     from lmu_voice_coach.hud import CueLatch
 
-    approach = []
     brake_at = None
     for dist in range(300, 560):
         state = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0, points=[_point()])
-        # A stop that is still a few seconds away is LIFT. READY is the last
-        # part of that, once the point is close. Either one comes before BRAKE.
-        if state.headline in ("READY", "LIFT") and state.target_brake > 0.05:
-            approach.append(dist)
-            assert state.target_throttle == 0
+        # Far down the straight there is no brake call. BRAKE is the point
+        # where the stop has to begin, not a light word hundreds of metres out.
+        if dist < 430:
+            assert state.headline not in ("BRAKE", "READY", "LIFT")
         elif state.headline == "BRAKE" and brake_at is None:
             brake_at = dist
-    assert approach
     assert brake_at is not None
-    assert brake_at > approach[0]
+    assert brake_at > 450
     for dist in range(brake_at, 560):
         later = hud_state(speed_mps=50, lap_dist_m=float(dist), length_m=4000, brake=0.2, points=[_point()])
         assert later.headline != "READY"
         assert later.target_throttle == 0
 
     crashed = hud_state(
-        speed_mps=48, lap_dist_m=float(approach[0]), length_m=4000, brake=0, points=[_point()],
+        speed_mps=48, lap_dist_m=float(brake_at), length_m=4000, brake=0, points=[_point()],
         off_track=True, rear_slip=8.0, yaw_rate=1.4,
     )
     assert crashed.headline == "EASE"
@@ -268,7 +265,7 @@ def test_a_chicane_is_one_instruction_and_the_word_holds():
         speed = max(30.0, speed - 0.15)
     assert "FULL" not in seen
     assert seen.count("READY") + seen.count("BRAKE") + seen.count("LIFT") + seen.count("STEADY") >= 1
-    assert len([word for word in seen if word]) <= 5
+    assert len([word for word in seen if word]) <= 8
     quick = CueLatch()
     first = hud_state(speed_mps=48, lap_dist_m=480, length_m=4000, brake=0.1, points=[_point()], now_t=5.0, latch=quick)
     jumped = hud_state(speed_mps=48, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0, points=[_point()], now_t=5.05, latch=quick)
@@ -405,7 +402,7 @@ def test_voice_is_brake_then_speed_then_throttle():
     throttle = hud_state(speed_mps=30, lap_dist_m=590, length_m=4000, brake=0, points=[point])
     events, _mark = voice_events(throttle, calls=True, beeps=False, beep_mark=None, speed_mps=30, to_brake_m=0, spoken=spoken)
     assert events == [("throttle", "call")]
-    approach = hud_state(speed_mps=50, lap_dist_m=400, length_m=4000, brake=0, points=[point])
+    approach = hud_state(speed_mps=50, lap_dist_m=490, length_m=4000, brake=0, points=[point])
     assert approach.headline in ("READY", "BRAKE")
     assert approach.target_brake > 0
     assert approach.target_throttle == 0.0

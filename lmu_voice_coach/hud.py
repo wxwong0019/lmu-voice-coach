@@ -852,13 +852,14 @@ def refresh_cues(session, sample) -> list[CuePoint]:
     if sample is not None:
         samples = getattr(getattr(session, "builder", None), "samples", []) or []
         count = len(samples)
-        from .plan import learn_curve
+        from .plan import learn_curve, learn_stops
 
         session._speed_curve = learn_curve(
             getattr(session, "_speed_curve", None),
             samples,
             CLASS_G[car_class(getattr(sample, "car", ""))][1] * 9.81,
         )
+        session._speed_curve = learn_stops(session._speed_curve, samples)
         if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
             session._hud_count = count
             session._hud_scanned = True
