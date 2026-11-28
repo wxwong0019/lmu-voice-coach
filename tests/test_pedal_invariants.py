@@ -78,11 +78,17 @@ def test_mark_and_word_agree_and_the_brake_owns_the_tyre():
     checked = 0
     for path in _recordings():
         samples, frames = _replay(path)
+        shown_since = None
+        shown_word = None
         for sample, state in zip(samples, frames):
             if state is None or sample.in_pits:
                 continue
             checked += 1
             word = state.headline
+            if word != shown_word:
+                shown_since = sample.t
+                shown_word = word
+            word_age = 0.0 if shown_since is None else sample.t - shown_since
             if word in BRAKE_WORDS and not (word == "LIFT" and state.reason == "slide"):
                 assert state.target_throttle == 0.0, (path.name, sample.lap_dist_m, word)
                 assert state.target_brake > 0.05, (path.name, sample.lap_dist_m, word, state.target_brake)
@@ -93,7 +99,8 @@ def test_mark_and_word_agree_and_the_brake_owns_the_tyre():
                 assert state.target_brake == 0.0 and state.target_throttle == 0.0
             elif word in ("STEADY", "EASE"):
                 assert state.target_brake == 0.0 and state.target_throttle == 0.0
-            if sample.brake > 0.08:
+            if sample.brake > 0.08 and word_age >= 0.30 - 1e-9:
+                # A word that just arrived finishes its 0.3 s. After that, power is gone.
                 assert state.target_throttle == 0.0, (path.name, sample.lap_dist_m, word, state.target_throttle)
             if word == "READY":
                 assert state.target_mps <= 0 or sample.speed_mps > state.target_mps + 1.0, (
@@ -282,7 +289,7 @@ def test_a_gripped_exit_is_not_a_slide_and_a_loose_rear_is():
     loose_card["yaw_rate"] = 0.55
     loose_card["speed_mps"] = 40.0
     loose_card["steer"] = 0.15
-    for step, stamp in enumerate((30.0, 30.04, 30.08, 30.12)):
+    for step, stamp in enumerate((30.0, 30.10, 30.20, 30.40)):
         state = hud_state(lat_g=0.30, now_t=stamp, **loose_card)
     assert state.headline == "EASE"
     assert state.reason == "slide"
@@ -312,21 +319,31 @@ def test_off_track_slides_and_throttle_on_every_recording():
         samples, frames = _replay(path)
         # The same hold the card uses. A single sample of yaw-over-grip is not a slide yet.
         slide = RearSlide()
+        word_since = 0.0
+        previous_word = None
         for sample, state in zip(samples, frames):
             loose = slide.update(
                 sample.t, sample.steering, sample.yaw_rate, sample.speed_mps, sample.lat_g, sample.rear_slip,
             )
             if state is None or sample.in_pits:
                 continue
+            if state.headline != previous_word:
+                word_since = sample.t
+                previous_word = state.headline
             checked += 1
             inside = abs(sample.lateral_m) <= abs(sample.track_edge_m)
             if inside:
                 assert not past_the_edge(sample), (path.name, sample.lap_dist_m)
             if loose:
-                assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m, sample.rear_slip)
-                assert state.headline not in ("MORE", "FULL", "GENTLE"), (
-                    path.name, sample.t, sample.lap_dist_m, state.headline,
-                )
+                # A word that has already been up for 0.3 s cannot stay through
+                # the slide. One that just arrived stays until it is readable,
+                # which is what keeps it off the short-word list.
+                age = sample.t - word_since
+                if age >= 0.30 - 1e-9:
+                    assert state.headline != "BRAKE", (path.name, sample.t, sample.lap_dist_m, sample.rear_slip)
+                    assert state.headline not in ("MORE", "FULL", "GENTLE"), (
+                        path.name, sample.t, sample.lap_dist_m, state.headline,
+                    )
     assert checked > 1000
 
 

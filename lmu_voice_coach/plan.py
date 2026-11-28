@@ -32,6 +32,11 @@ HYSTERESIS_S = 0.12
 # A word has to be there for this long before it can be replaced. One frame
 # of LIFT between throttle words is the flicker.
 WORD_HOLD_S = 0.30
+
+
+def _held_long_enough(elapsed: float) -> bool:
+    """True once a word has been up for the dwell, within a sample of rounding."""
+    return elapsed >= WORD_HOLD_S - 1e-4
 # How fast the brake mark may move, per second, once the stop is on the card.
 MARK_RATE = 0.60
 # Brake pedal above this means the tyre is already braking. No throttle target.
@@ -1066,20 +1071,114 @@ def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -
     return "STEADY", ""
 
 
-def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
-    """The pedal the card shows. One word at a time, and the mark does not jump.
+def _throttle_word(signed: float, shown: str) -> str:
+    """STEADY, GENTLE, MORE, FULL. A tenth of noise does not cross the line."""
+    full, more, gentle = 0.72, 0.42, 0.14
+    band = HYSTERESIS
+    if shown == "FULL" and signed >= full - band:
+        return "FULL"
+    if shown == "MORE" and signed >= more - band:
+        if signed >= full:
+            return "FULL"
+        return "MORE"
+    if shown == "GENTLE" and signed >= gentle - band:
+        if signed >= full:
+            return "FULL"
+        if signed >= more:
+            return "MORE"
+        return "GENTLE"
+    if shown == "STEADY" and signed < gentle:
+        return "STEADY"
+    if signed >= full:
+        return "FULL"
+    if signed >= more:
+        return "MORE"
+    if signed >= gentle:
+        return "GENTLE"
+    return "STEADY"
 
-    A firm BRAKE may replace a throttle word at once: that is the call.
-    LIFT, and any return to the brakes after the stop, has to last a third of
-    a second. Inside a stop the word only moves BRAKE then LIFT. The mark
-    walks toward the raw value, and a tenth of noise does not move it.
+
+def _candidate_word(held: Pedal, shown: str, mark: float) -> str:
+    """The word the mark is asking for, before the dwell."""
+    if held.word == "EASE" or held.reason == "slide":
+        return "EASE"
+    if held.word == "READY":
+        return "READY"
+    if held.word in ("BRAKE", "LIFT") or mark <= -0.05:
+        if mark <= -0.42:
+            return "BRAKE"
+        if mark <= -0.05:
+            return "LIFT"
+        return ""
+    if held.word in ("FULL", "MORE", "GENTLE", "STEADY"):
+        return _throttle_word(held.signed, shown)
+    return held.word
+
+
+def _in_word_band(word: str, signed: float) -> bool:
+    if word == "BRAKE":
+        return signed <= -0.42 + 1e-9
+    if word == "LIFT":
+        return -0.42 < signed <= -0.05 + 1e-9
+    if word == "FULL":
+        return signed >= 0.72 - 1e-9
+    if word == "MORE":
+        return 0.42 - 1e-9 <= signed < 0.72
+    if word == "GENTLE":
+        return 0.14 - 1e-9 <= signed < 0.42
+    if word in ("STEADY", "EASE", ""):
+        return abs(signed) <= 0.05
+    return True
+
+
+def _pedal_for(held: Pedal, word: str, mark: float, previous: Pedal | None) -> Pedal:
+    """A pedal whose mark sits in the same band as its word."""
+    if word == "BRAKE":
+        mark = min(mark, -0.42)
+    elif word == "LIFT":
+        mark = -0.20 if not (-0.42 < mark <= -0.05) else mark
+    elif word == "FULL":
+        mark = max(mark, 0.72)
+    elif word == "MORE":
+        mark = min(0.71, max(mark, 0.42))
+    elif word == "GENTLE":
+        mark = min(0.41, max(mark, 0.14))
+    elif word in ("STEADY", "EASE", ""):
+        mark = 0.0
+    if previous is not None and previous.word in ("BRAKE", "LIFT") and word in ("BRAKE", "LIFT"):
+        step = mark - previous.signed
+        if abs(step) > 0.22:
+            mark = previous.signed + math.copysign(0.22, step)
+    reason = held.reason if word == held.word else ""
+    if word == "" and held.bound and held.reason == "trail":
+        reason = "trail"
+    if word == "EASE":
+        reason = "slide"
+    return Pedal(
+        mark, word, reason, held.above, held.real_brake and word in ("BRAKE", "LIFT"),
+        held.distance_m, held.safe_mps, bound=held.bound and word in ("BRAKE", "LIFT"),
+    )
+
+
+def _phase_name(word: str) -> str:
+    if word == "BRAKE":
+        return "brake"
+    if word == "LIFT":
+        return "lift"
+    return "out"
+
+
+def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
+    """The one place the card's word is chosen.
+
+    A new word has to be asking for 0.3 s before it replaces the one on the
+    card, and the one on the card stays up for 0.3 s. The first BRAKE of a
+    stop is the exception: it shows at once, and then it too stays for 0.3 s.
+    STEADY, GENTLE, MORE and FULL need a tenth past the line before they swap.
     """
     held = hold_pedal(latch, now_t, raw)
     if latch is None or now_t is None:
         return held
-    if held.word == "EASE" or held.reason == "slide":
-        # A slide replaces the corner at once. Waiting would leave BRAKE up over it.
-        return _remember_steady(latch, now_t, held, "out")
 
     phase = getattr(latch, "_sm_phase", "out")
     prev_mark = getattr(latch, "_sm_mark", None)
@@ -1109,92 +1208,104 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
             else:
                 mark = min(prev_mark + 0.10, landed)
 
-    if mark <= -0.42:
-        want = "BRAKE"
-    elif mark <= -0.05:
-        want = "LIFT"
-    else:
-        want = "" if held.word in ("BRAKE", "LIFT") else held.word
-
+    shown = getattr(latch, "_sm_pedal", None)
     saw_brake = bool(getattr(latch, "_sm_saw_brake", False))
-    # A light mark while he is still above that target is not the release.
-    # Showing it, then refusing to go back to BRAKE, hid the next stop.
-    if want == "LIFT" and not saw_brake and held.above:
-        if shown_word not in ("BRAKE", "LIFT"):
-            want = shown_word
-            mark = prev_mark if isinstance(prev_mark, float) and prev_mark > -0.05 else 0.0
-    if phase == "lift" and want == "BRAKE" and saw_brake:
-        # Already trailed off this stop. Do not go back to a firm brake.
-        want = "LIFT"
+    # The raw pedal is the request. The held one can still be the previous
+    # word for a tenth, and that tenth must not keep a throttle mark up.
+    if raw.bound and raw.word == "BRAKE":
+        candidate = "BRAKE"
+    elif raw.bound and raw.word == "LIFT":
+        # Walk a firm mark down before the word changes, so it does not jump.
+        candidate = "LIFT" if prev_mark is None or prev_mark > -0.42 else "BRAKE"
+    elif raw.word == "EASE" or raw.reason == "slide":
+        candidate = "EASE"
+    elif raw.reason == "clear" and shown_word in ("FULL", "MORE", "GENTLE", "STEADY"):
+        candidate = ""
+    else:
+        candidate = _candidate_word(held, shown_word, mark)
+    # A light mark before the firm call is not the release. Showing it locked
+    # the next stop out of BRAKE.
+    if (
+        candidate == "LIFT"
+        and not saw_brake
+        and held.above
+        and shown_word not in ("BRAKE", "LIFT")
+        and not (raw.bound and raw.word in ("BRAKE", "LIFT"))
+    ):
+        # A light mark before the firm call is not the release.
+        candidate = shown_word
+    if phase == "lift" and candidate == "BRAKE":
+        # Already on the light brake. Do not go back to BRAKE in this stop.
+        candidate = "LIFT"
         mark = max(mark, -0.40)
 
-    # FULL does not cut MORE off after one frame. A word has to last long
-    # enough to read. The mark can still be walking toward full.
-    immediate = prev_t is None or (
-        phase == "out"
-        and want == "BRAKE"
+    def settle(word: str, use_mark: float):
+        if word == "BRAKE":
+            latch._sm_saw_brake = True
+        elif word not in ("BRAKE", "LIFT"):
+            latch._sm_saw_brake = False
+        chosen = _pedal_for(held, word, use_mark, shown if isinstance(shown, Pedal) else None)
+        return _remember_steady(latch, now_t, chosen, _phase_name(word))
+
+    if not isinstance(shown, Pedal):
+        latch._sm_pending = None
+        return settle(candidate, mark)
+
+    if candidate == shown.word:
+        latch._sm_pending = None
+        use = mark if _in_word_band(candidate, mark) else shown.signed
+        return settle(candidate, use)
+
+    # A stop's first BRAKE, or a slide, can replace a word that has already
+    # been up long enough to read. Neither one is allowed to flash.
+    word_t = getattr(latch, "_sm_word_t", None)
+    shown_for = 0.0 if word_t is None else now_t - word_t
+    safety_brake = (
+        candidate == "BRAKE"
         and held.bound
-        and mark <= -0.42
+        and not saw_brake
+        and shown.word != "BRAKE"
     )
-    shown_for = 0.0 if prev_t is None else now_t - (getattr(latch, "_sm_word_t", now_t) or now_t)
-    frame_gap = 0.0 if prev_t is None else now_t - prev_t
-    # A gap since the last frame already covers the wait. 30 Hz still waits.
-    if want != shown_word and not immediate and frame_gap >= WORD_HOLD_S and shown_for >= WORD_HOLD_S:
-        latch._sm_pending = None
-        immediate = True
-    if want != shown_word and not immediate and shown_word and shown_for < WORD_HOLD_S:
-        # The word on the card has not been up long enough to change.
-        previous = getattr(latch, "_sm_pedal", None)
-        if isinstance(previous, Pedal):
-            latch._sm_t = now_t
-            return previous
-    if want != shown_word and not immediate:
-        # Leaving FULL for a lighter throttle is one change. The exact word
-        # can still be walking down, and that must not reset the wait.
-        pending_key = want
-        if shown_word == "FULL" and want in ("MORE", "GENTLE", "STEADY", ""):
-            pending_key = "below-full"
-        pending = getattr(latch, "_sm_pending", None)
-        if pending != pending_key:
-            latch._sm_pending = pending_key
-            latch._sm_pending_t = now_t
-            previous = getattr(latch, "_sm_pedal", None)
-            if isinstance(previous, Pedal):
-                latch._sm_t = now_t
-                return previous
-            want = shown_word
-        elif now_t - (getattr(latch, "_sm_pending_t", now_t) or now_t) < WORD_HOLD_S:
-            previous = getattr(latch, "_sm_pedal", None)
-            if isinstance(previous, Pedal):
-                latch._sm_t = now_t
-                return previous
-            want = shown_word
-        else:
-            latch._sm_pending = None
-    else:
-        latch._sm_pending = None
-
-    if want == "BRAKE":
-        phase = "brake"
-        latch._sm_saw_brake = True
-    elif want == "LIFT":
-        phase = "lift"
-    else:
-        phase = "out"
-        latch._sm_saw_brake = False
-
-    if want == "BRAKE" and mark > -0.42:
-        mark = -0.42
-    if want == "LIFT" and not (-0.42 < mark <= -0.05):
-        mark = min(-0.08, max(mark, -0.40))
-    reason = held.reason if want == held.word else ""
-    if want == "" and held.bound and held.reason == "trail":
-        reason = "trail"
-    chosen = Pedal(
-        mark, want, reason, held.above, held.real_brake and want in ("BRAKE", "LIFT"),
-        held.distance_m, held.safe_mps, bound=held.bound and want in ("BRAKE", "LIFT"),
+    safety_slide = candidate == "EASE" and shown.word != "EASE"
+    # His foot is on the brake and this is not the stop. A throttle word that
+    # has already been readable comes off now. The mark cannot stay on power.
+    drop_power = (
+        candidate == ""
+        and shown.word in ("FULL", "MORE", "GENTLE", "STEADY")
+        and _held_long_enough(shown_for)
     )
-    return _remember_steady(latch, now_t, chosen, phase)
+    # A throttle word that has been readable gives way at once to the brake.
+    # Waiting out the dwell kept power on the card after his foot was down.
+    leave_power = (
+        shown.word in ("FULL", "MORE", "GENTLE", "STEADY")
+        and candidate in ("BRAKE", "LIFT")
+        and _held_long_enough(shown_for)
+    )
+    if (safety_brake or safety_slide or drop_power or leave_power) and (
+        not shown.word or _held_long_enough(shown_for)
+    ):
+        latch._sm_pending = None
+        if safety_brake:
+            return settle("BRAKE", min(mark, -0.42))
+        if safety_slide:
+            return settle("EASE", 0.0)
+        if leave_power:
+            return settle(candidate, mark)
+        return settle("", 0.0)
+    pending = getattr(latch, "_sm_pending", None)
+    if pending != candidate:
+        # Count from the previous sample, so a word has to keep asking.
+        latch._sm_pending = candidate
+        latch._sm_pending_t = prev_t if prev_t is not None else now_t
+    asked_for = now_t - (getattr(latch, "_sm_pending_t", now_t) or now_t)
+    if shown.word and not _held_long_enough(shown_for):
+        latch._sm_t = now_t
+        return shown
+    if not _held_long_enough(asked_for):
+        latch._sm_t = now_t
+        return shown
+    latch._sm_pending = None
+    return settle(candidate, mark)
 
 
 def _remember_steady(latch, now_t: float | None, pedal: Pedal, phase: str) -> Pedal:

@@ -401,7 +401,7 @@ def hud_state(
     """
     del reference_brake, max_decel, lead_s, extra_m, previous_steer
     del throttle_delay_m, reference_throttle, force_gentle, gear
-    from .plan import Pedal, RearSlide, _label, curve_from_points, pedal_target, ramp_positive, steady_pedal
+    from .plan import Pedal, RearSlide, curve_from_points, pedal_target, ramp_positive, steady_pedal
 
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
     if latch is not None and now_t is not None and latch.frame_t == now_t and isinstance(latch.cached, HudState):
@@ -454,31 +454,13 @@ def hud_state(
             rear_loose=rear_loose,
         )
         raw = ramp_positive(latch, now_t, raw, lat_g, steer)
+        if brake >= 0.08 and raw.word not in ("BRAKE", "LIFT", "EASE"):
+            # Not a brake word, and his foot is down. The dwell drops power.
+            raw = Pedal(0.0, "", "clear", raw.above, False, raw.distance_m, raw.safe_mps, bound=raw.bound)
+        elif rear_slip > 3.5 and raw.word not in ("BRAKE", "LIFT", "EASE"):
+            # A sliding rear asks for EASE. The dwell shows it once the current word is readable.
+            raw = Pedal(0.0, "EASE", "slide", raw.above, False, raw.distance_m, raw.safe_mps)
         shown = steady_pedal(latch, now_t, raw)
-        # A throttle label cannot survive a pedal that is not this stop.
-        # The stop itself is already in `shown`; replacing it here flashed LIFT.
-        if shown.signed > 0.0 and brake >= 0.08 and not shown.bound:
-            # The pedal is down and this is not the stop. Do not rename it to STEADY.
-            shown = Pedal(0.0, "", "", shown.above, False, shown.distance_m, shown.safe_mps)
-            if latch is not None:
-                latch.plan_pedal = shown
-        elif (
-            shown.word in ("MORE", "GENTLE", "STEADY")
-            and raw.signed >= 0.72
-            and abs(steer) < 0.06
-            and abs(lat_g) < 0.5
-            and rear_slip < 3.5
-        ):
-            # A straight is the circle. Do not leave MORE up after the wheel has opened.
-            shown = raw
-            if latch is not None:
-                latch.plan_pedal = shown
-        elif shown.signed > 0.0 and rear_slip > 3.5:
-            # A real slide is EASE, mark in the centre. LIFT is only a light brake.
-            word, reason = _label(0.0, "slide", False, shown.above, shown.distance_m)
-            shown = Pedal(0.0, word, reason, shown.above, False, shown.distance_m, shown.safe_mps)
-            if latch is not None:
-                latch.plan_pedal = shown
         plan_signed, word, reason = shown.signed, shown.word, shown.reason
         distance = shown.distance_m
         safe = shown.safe_mps

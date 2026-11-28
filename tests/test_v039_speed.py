@@ -88,13 +88,41 @@ def test_the_shown_mark_is_what_gets_recorded(tmp_path):
     assert samples[0].vehicle_class == "LMGT3"
 
 
-def _replay(path):
+def _preload(samples):
+    from lmu_voice_coach.plan import SpeedCurve, _lap_apexes, _sustained_decel
+
+    def laps_of(rows):
+        laps, cur, prev = [], [], None
+        for item in rows:
+            if prev is not None and item.lap_dist_m < prev - 500 and len(cur) > 30:
+                laps.append(cur)
+                cur = []
+            cur.append(item)
+            prev = item.lap_dist_m
+        if len(cur) > 30:
+            laps.append(cur)
+        return laps
+
+    built = laps_of(samples)
+    source = built[:-1] if len(built) > 1 else built
+    curve = SpeedCurve(length_m=samples[0].track_length_m or 0.0)
+    for lap in source:
+        if len(lap) < 40:
+            continue
+        curve.apexes.extend(row for row in _lap_apexes(lap) if row[3] >= 4.0)
+        curve.peak_decel = max(curve.peak_decel, _sustained_decel(lap))
+    return curve
+
+
+def _replay(path, preloaded=False):
     samples, _marks, header = load_recording(path)
     session = CoachSession(settings=Settings(
         aggression=float(header.get("aggression") or 0.85),
         voice_calls=False,
         voice_beeps=False,
     ))
+    if preloaded:
+        session._speed_curve = _preload(samples)
     frames = []
     for sample in samples:
         session.feed(sample)
@@ -126,7 +154,7 @@ def test_the_word_does_not_flicker_and_the_mark_does_not_jump():
             nxt = spells[index + 1][1]
             nxt_word = spells[index + 1][0]
             # A slide may cut a brake word. Anything else has to be readable.
-            if word in BRAKE_WORDS and nxt - start < 0.30 and nxt_word != "EASE":
+            if word in BRAKE_WORDS and nxt - start < 0.30 - 1e-4 and nxt_word != "EASE":
                 raise AssertionError(f"{path.name} {word} lasted {nxt - start:.2f}s at t={start:.2f}")
         prev_brake = None
         for sample, state in zip(samples, frames):
@@ -138,3 +166,29 @@ def test_the_word_does_not_flicker_and_the_mark_does_not_jump():
                 assert jump <= 0.22, (path.name, sample.lap_dist_m, prev_brake, state.target_brake)
             prev_brake = state.target_brake if state.headline in BRAKE_WORDS else None
     assert checked > 1000
+
+
+def test_no_word_on_the_card_is_shorter_than_a_third_of_a_second():
+    """Fresh and preloaded. A word stays long enough to read, on every lap."""
+    folder = Path(__file__).resolve().parent / "recordings"
+    paths = sorted(folder.glob("Fuji_v03*.lmurec"))
+    assert len(paths) >= 5
+    for path in paths:
+        for preloaded in (False, True):
+            samples, frames = _replay(path, preloaded=preloaded)
+            spells = []
+            for sample, state in zip(samples, frames):
+                if state is None or sample.in_pits:
+                    continue
+                word = state.headline
+                if spells and spells[-1][0] == word:
+                    spells[-1] = (word, spells[-1][1], sample.t, spells[-1][3])
+                else:
+                    spells.append((word, sample.t, sample.t, sample.lap_dist_m))
+            for word, start, _end, dist in spells[:-1]:
+                if not word:
+                    continue
+                nxt = next(item[1] for item in spells if item[1] > start)
+                assert nxt - start >= 0.30 - 1e-9, (
+                    path.name, "preloaded" if preloaded else "fresh", word, round(nxt - start, 3), dist,
+                )

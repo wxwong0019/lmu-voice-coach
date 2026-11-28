@@ -338,7 +338,15 @@ def replay_recording(path: Path, csv_path: Path | None = None) -> ReplaySummary:
         if brake_t is not None and sample.brake >= 0.2:
             summary.brake_leads_s.append(sample.t - brake_t)
             brake_t = None
-        if state.phase == "throttle" and state.headline == "FULL" and sample.rear_slip > 4.0:
+        word_started = getattr(getattr(session, "_cue_latch", None), "_sm_word_t", None)
+        word_age = 0.0 if word_started is None else sample.t - word_started
+        if (
+            state.phase == "throttle"
+            and state.headline == "FULL"
+            and sample.rear_slip > 4.0
+            and word_age >= 0.30
+        ):
+            # FULL that has already been readable and is still up over a slide.
             summary.throttle_during_slide += 1
         cue_text = spoken[-1].text if spoken else ""
         if cue_text:
