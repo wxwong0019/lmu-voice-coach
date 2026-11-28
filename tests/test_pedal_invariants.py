@@ -574,3 +574,42 @@ def test_v036_brake_point_is_where_his_decel_must_start():
             continue
         if state.headline == "LIFT" and abs(sample.steering) < 0.08 and abs(sample.lat_g) < 0.5:
             raise AssertionError(f"LIFT on a straight at {sample.lap_dist_m:.0f} m, before the brake point")
+
+
+def test_a_metre_of_lap_distance_noise_does_not_erase_the_stop():
+    """The slow sample can sit a metre behind the one before it.
+
+    That is noise, not a new lap. Treating it as a wrap left the apex with
+    no brake onset, and the next lap never heard the stop.
+    """
+    from helpers import sample
+    from lmu_voice_coach.plan import _stop_of
+
+    lap = []
+    dist = 2500.0
+    speed = 60.0
+    for i in range(90):
+        dist += 2.0
+        braking = i >= 25
+        if braking:
+            speed = max(18.0, speed - 0.7)
+        lap.append(sample(
+            t=i * 0.05,
+            lap_dist_m=dist,
+            speed_mps=speed,
+            brake=0.7 if braking else 0.0,
+            in_pits=False,
+        ))
+    apex = len(lap) - 6
+    # The apex sample jitters a metre back from the one before it.
+    lap[apex] = sample(
+        t=lap[apex].t,
+        lap_dist_m=lap[apex - 1].lap_dist_m - 1.0,
+        speed_mps=lap[apex].speed_mps,
+        brake=0.4,
+        in_pits=False,
+    )
+    dist_m, apex_speed, entry_speed, decel = _stop_of(lap, apex)
+    assert decel > 6.0
+    assert entry_speed > apex_speed + 15.0
+    assert dist_m == lap[apex].lap_dist_m

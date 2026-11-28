@@ -281,7 +281,10 @@ def _stop_of(lap, index) -> tuple:
     sample = lap[index]
     peak_i = index
     for cursor in range(index - 1, max(0, index - 400), -1):
-        if lap[cursor].lap_dist_m > sample.lap_dist_m:
+        # A metre of lap-distance noise is not the start of the lap. Stopping
+        # on it left the apex with no brake and no decel, so the next lap
+        # never heard the stop.
+        if lap[cursor].lap_dist_m > lap[cursor + 1].lap_dist_m + 200.0:
             break
         if lap[cursor].speed_mps >= lap[peak_i].speed_mps:
             peak_i = cursor
@@ -493,6 +496,11 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             ahead = (apex_dist - dist) % length
             if ahead > look or ahead < 8.0:
                 continue
+            # The last few metres, once the speed is already well below the
+            # entry, are the apex. Restarting BRAKE there flickers with the
+            # throttle. The warning belongs on the way in.
+            if ahead < 25.0 and speed < entry_speed - 8.0:
+                continue
             safe = curve.v_safe(apex_dist, lat_limit, share)
             target = apex_speed if safe is None else min(apex_speed, safe)
             if speed <= target + MIN_GAP_MPS:
@@ -505,8 +513,11 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             # already bled off would push it toward the apex as he brakes.
             used = min(decel, apex_decel)
             gap = _stopping_distance(entry_speed, target, used)
+            # Extra room when this lap is faster uses the class budget, not the
+            # corner's average. The average is often a trail, and using it here
+            # opened the word more than a hundred metres early.
             if speed > entry_speed + 1.0 and entry_speed > target + 12.0:
-                gap += _stopping_distance(speed, entry_speed, used)
+                gap += _stopping_distance(speed, entry_speed, decel)
             gap += lead
             if ahead > gap:
                 continue
