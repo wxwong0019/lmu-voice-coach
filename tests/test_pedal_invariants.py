@@ -335,12 +335,16 @@ def test_a_loaded_corner_does_not_keep_the_straights_full_throttle():
     so the card cannot invite power while the rear is already working.
     """
     from lmu_voice_coach.hud import CueLatch, hud_state
+    from lmu_voice_coach.plan import SpeedCurve
 
+    road = SpeedCurve(length_m=4536.0)
+    for metre in range(1400, 2200, 10):
+        road.add(float(metre), 0.0004)
     latch = CueLatch()
     base = dict(
         speed_mps=40.0, lap_dist_m=1600.0, length_m=4536.0, brake=0.0, points=[],
         yaw_rate=0.12, rear_slip=1.2, throttle=0.4, latch=latch,
-        lat_limit_g=1.55, decel_g=1.65,
+        lat_limit_g=1.55, decel_g=1.65, curve=road,
     )
     first = hud_state(steer=0.20, lat_g=0.30, now_t=5.0, **base)
     assert first.headline == "FULL"
@@ -404,8 +408,19 @@ def test_v036_straight_brake_clip_lift_and_exits():
     straight = pedal_target(
         speed_mps=70.0, lat_g=0.02, slip=2.8, steer=0.0, throttle=0.9, **common,
     )
-    assert straight.word == "FULL", straight.word
-    assert straight.signed >= 0.72
+    # No map yet. FULL here would be a guess about a corner that is not learned.
+    assert straight.word == "", straight.word
+    assert straight.signed == 0.0
+    from lmu_voice_coach.plan import SpeedCurve
+    road = SpeedCurve(length_m=4536.0)
+    for metre in range(0, 800, 10):
+        road.add(float(metre), 0.0004)
+    known = pedal_target(
+        speed_mps=70.0, lat_g=0.02, slip=2.8, steer=0.0, throttle=0.9,
+        curve=road, **{k: v for k, v in common.items() if k != "curve"},
+    )
+    assert known.word == "FULL", known.word
+    assert known.signed >= 0.72
 
     # 1.6 g on a 1.47 g circle. The curve would want a stop. The slice is zero.
     full_circle = pedal_target(

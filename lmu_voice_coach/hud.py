@@ -486,7 +486,7 @@ def hud_state(
         target_throttle=target_throttle,
         show_throttle_bar=False,
         throttle_match="good",
-        show_pedal=True,
+        show_pedal=bool(word),
         reason=reason,
     )
     if latch is not None and now_t is not None:
@@ -496,6 +496,8 @@ def hud_state(
 
 
 def _phase_for(word: str, *, learning: bool) -> str:
+    if not word:
+        return "neutral"
     if learning and word in ("FULL", "MORE", "GENTLE", "STEADY"):
         return "learning"
     if word == "READY":
@@ -510,6 +512,8 @@ def _phase_for(word: str, *, learning: bool) -> str:
 
 
 def _word_color(word: str) -> str:
+    if not word:
+        return "neutral"
     if word == "BRAKE":
         return "red"
     if word in ("LIFT", "READY", "WAIT"):
@@ -860,6 +864,7 @@ def refresh_cues(session, sample) -> list[CuePoint]:
             CLASS_G[car_class(getattr(sample, "car", ""))][1] * 9.81,
         )
         session._speed_curve = learn_stops(session._speed_curve, samples)
+        session._curve_dirty = True
         if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
             session._hud_count = count
             session._hud_scanned = True

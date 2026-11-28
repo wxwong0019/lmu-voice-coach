@@ -26,12 +26,15 @@ class Store:
         self.best_path = self.root / "best_laps.json"
         self.pro_path = self.root / "pro_laps.json"
         self.cues_path = self.root / "learned_cues.json"
+        self.curve_path = self.root / "speed_curves.json"
         self.settings_path = self.root / "settings.json"
         self.sessions = self.root / "sessions"
         self.sessions.mkdir(parents=True, exist_ok=True)
+        self._curves_readable = True
         self._best = self._read_json(self.best_path)
         self._pro = self._read_json(self.pro_path)
         self._cues = self._read_json(self.cues_path)
+        self._curves = self._read_json(self.curve_path)
 
     def key(self, track: str, car: str) -> str:
         return f"{track.strip()}|{car.strip()}"
@@ -64,6 +67,27 @@ class Store:
     def get_cues(self, track: str, car: str) -> list:
         rows = self._cues.get(self.key(track, car))
         return list(rows) if isinstance(rows, list) else []
+
+    def get_curve(self, track: str, car: str):
+        """The safe-speed map and stops for this car, or nothing if this combo is new."""
+        from .plan import curve_from_json
+
+        raw = self._curves.get(self.key(track, car))
+        if not isinstance(raw, dict):
+            return None
+        return curve_from_json(raw)
+
+    def save_curve(self, track: str, car: str, curve) -> None:
+        """Write the map for this car. Other cars in the file stay put."""
+        from .plan import curve_to_json
+
+        if not track or not car or curve is None:
+            return
+        if not self._curves_readable:
+            # A torn file must not be replaced by the one car we still have in memory.
+            return
+        self._curves[self.key(track, car)] = curve_to_json(curve)
+        self._write_json(self.curve_path, self._curves)
 
     def save_cues(self, track: str, car: str, rows: list) -> None:
         if not track or not car or not rows:
@@ -207,11 +231,18 @@ class Store:
 
     def _read_json(self, path: Path) -> dict:
         if not path.exists():
+            if path == getattr(self, "curve_path", None):
+                self._curves_readable = True
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
+            if path == getattr(self, "curve_path", None):
+                self._curves_readable = False
             return {}
+        if path == getattr(self, "curve_path", None):
+            self._curves_readable = isinstance(loaded, dict)
+        return loaded if isinstance(loaded, dict) else {}
 
     def _write_json(self, path: Path, payload: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

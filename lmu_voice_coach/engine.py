@@ -210,6 +210,7 @@ class Engine:
                     self._ensure_reference(sample.track, sample.car)
                     phrases = self.session.feed(sample)
                     self._store_cues(sample)
+                    self._store_curve(sample)
                     self._record(sample)
         if coaching or playing_demo:
             self._speak(phrases, sample)
@@ -281,7 +282,7 @@ class Engine:
         """Load the saved lap for this track and car, and drop any other combo."""
         if not track or not car:
             return
-        key = f"{track}|{car}"
+        key = self.store.key(track, car)
         if key == self._loaded_key:
             return
         self._loaded_key = key
@@ -290,15 +291,21 @@ class Engine:
             self.session._switch_combo()
         self.session.track = track
         self.session.car = car
+        # The brake card reads the safe-speed map, not the spoken reference.
+        # Load it even when a best lap exists, and even when this lap is the first.
+        saved_curve = self.store.get_curve(track, car)
+        if saved_curve is not None:
+            self.session._speed_curve = saved_curve
+        from .hud import cues_from_rows
+
+        learned = cues_from_rows(self.store.get_cues(track, car))
+        if learned:
+            self.session._persistent_cues = learned
+            self.session._hud_points = learned
         pro = self.store.get_pro(track, car) if self.settings.reference_mode == "pro" else None
         loaded = pro if pro is not None else self.store.get_best(track, car)
         if loaded is None:
-            from .hud import cues_from_rows
-
-            learned = cues_from_rows(self.store.get_cues(track, car))
-            if learned:
-                self.session._persistent_cues = learned
-                self.session._hud_points = learned
+            if saved_curve is not None or learned:
                 self.session.status_note = "Corners from the last session on this track."
             else:
                 self.session.status_note = "New car or track. Learning the first laps."
@@ -376,6 +383,19 @@ class Engine:
         if not enabled:
             self.recorder.close()
         self.store.save_settings(self.settings)
+
+    def _store_curve(self, sample) -> None:
+        """Keep the map on disk so the next session already knows these corners."""
+        if not getattr(self.session, "_curve_dirty", False):
+            return
+        if sample is None or not sample.track or not sample.car:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_curve_saved", 0.0) < 2.0:
+            return
+        self._curve_saved = now
+        self.store.save_curve(sample.track, sample.car, getattr(self.session, "_speed_curve", None))
+        self.session._curve_dirty = False
 
     def _store_cues(self, sample) -> None:
         if not getattr(self.session, "_cues_dirty", False):
@@ -553,6 +573,11 @@ class Engine:
     def _flush_summary_locked(self) -> None:
         if self.session.reference is not None and self.session.reference_time_s:
             self.store.save_best(self.session.reference, self.session.reference_time_s)
+        curve = getattr(self.session, "_speed_curve", None)
+        if curve is not None and self.session.track and self.session.car:
+            self.store.save_curve(self.session.track, self.session.car, curve)
+            self.session._curve_dirty = False
+            self._curve_saved = time.monotonic()
         maps = {}
         if self.session.map_ref and self.session.map_cur:
             filename = (self.session.map_title or "corner").replace(" ", "_").lower() + ".svg"

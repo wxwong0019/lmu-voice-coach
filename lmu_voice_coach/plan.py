@@ -123,6 +123,42 @@ class SpeedCurve:
             return None
         return full * math.sqrt(max(0.5, min(1.0, aggression)))
 
+    def known_ahead(self, dist_m: float, length_m: float, look_m: float = 500.0) -> bool:
+        """True when a stop or a measured bend is inside the brake lookahead.
+
+        An empty stretch is not a straight. FULL or STEADY there would be a guess
+        about a corner that has not been learned yet. The lookahead matches the
+        furthest brake point, so a known stop is not hidden on the way in.
+        """
+        length = length_m if length_m > 100 else self.length_m
+        if length <= 0:
+            return False
+        if self.apexes:
+            for apex_dist, _apex_speed, _entry, _decel in self.apexes:
+                ahead = (apex_dist - dist_m) % length
+                behind = (dist_m - apex_dist) % length
+                # Ahead: the brake point can see it. Behind: the exit of a
+                # corner just driven is known, it is not a new straight.
+                if ahead <= look_m or behind <= 160.0:
+                    return True
+        if not any(self.observations):
+            return False
+        self._grow()
+        step = max(self.bin_m, 1.0)
+        travelled = 0.0
+        while travelled <= look_m:
+            if self.kappa_at((dist_m + travelled) % length) is not None:
+                return True
+            travelled += step
+        # The bend just behind is the corner we are leaving. A kink further
+        # back must not make the next unseen straight look known.
+        travelled = step
+        while travelled <= 80.0:
+            if self.kappa_at((dist_m - travelled) % length) is not None:
+                return True
+            travelled += step
+        return False
+
 
 def curve_from_points(points, length_m: float, lat_limit: float) -> SpeedCurve:
     """A curve with one dip per saved corner, for callers that still pass apexes.
@@ -221,11 +257,124 @@ def _finish_lap(curve: SpeedCurve, lap) -> None:
     qualifying = 80.0 < duration < 200.0 and pits < 0.20 and moving > 0.70
     if qualifying and (curve.best_time is None or duration < curve.best_time - 0.05):
         curve.best_time = duration
-        curve.apexes = apexes
+        # A full lap saw the whole track. Its stops replace the list.
+        curve.apexes = list(apexes)
         return
-    # Until a full lap has counted, the corners already driven are the target.
-    if curve.best_time is None and apexes:
-        curve.apexes = apexes
+    if curve.best_time is None:
+        # No full lap yet. Keep what was loaded, and add this lap's corners.
+        _install_apexes(curve, apexes, authoritative=True)
+        return
+    # A later partial only adds a corner the best lap never drove through.
+    for new in apexes:
+        if new[3] < 4.0:
+            continue
+        if any(_apex_near(curve, new[0], old[0]) for old in curve.apexes):
+            continue
+        if curve.kappa_at(new[0]) is not None:
+            continue
+        curve.apexes.append(new)
+
+
+def _apex_near(curve: SpeedCurve, dist_a: float, dist_b: float) -> bool:
+    length = curve.length_m if curve.length_m > 100 else 0.0
+    if length <= 0:
+        return abs(dist_a - dist_b) < 50.0
+    delta = abs((dist_a - dist_b + length * 0.5) % length - length * 0.5)
+    return delta < 50.0
+
+
+def _install_apexes(curve: SpeedCurve, apexes, *, authoritative: bool) -> None:
+    """Keep a real stop. A partial lap fills a gap. It does not replace the best one."""
+    if authoritative:
+        kept = []
+        for old in curve.apexes:
+            if any(_apex_near(curve, old[0], new[0]) for new in apexes):
+                continue
+            kept.append(old)
+        kept.extend(apexes)
+        curve.apexes = kept
+        return
+    for new in apexes:
+        if new[3] < 4.0:
+            continue
+        if any(_apex_near(curve, new[0], old[0]) for old in curve.apexes):
+            continue
+        curve.apexes.append(new)
+
+
+def curve_to_json(curve: SpeedCurve) -> dict:
+    """The map a new session needs. Runtime buffers stay in memory."""
+    observations = []
+    for bucket in curve.observations:
+        observations.append([round(float(value), 5) for value in bucket[-9:]])
+    apexes = []
+    for dist_m, apex_speed, entry_speed, decel in export_apexes(curve):
+        apexes.append([
+            round(float(dist_m), 1),
+            round(float(apex_speed), 2),
+            round(float(entry_speed), 2),
+            round(float(decel), 2),
+        ])
+    return {
+        "version": 1,
+        "length_m": round(float(curve.length_m), 1),
+        "bin_m": float(curve.bin_m),
+        "observations": observations,
+        "apexes": apexes,
+        "peak_decel": round(float(curve.peak_decel), 2),
+        "best_time": None if curve.best_time is None else round(float(curve.best_time), 3),
+    }
+
+
+def curve_from_json(raw: dict) -> SpeedCurve | None:
+    """A stored map, ready to learn the new session on top. Empty input is nothing."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        length = float(raw.get("length_m") or 0.0)
+        bin_m = float(raw.get("bin_m") or BIN_M)
+    except (TypeError, ValueError):
+        return None
+    if length <= 100 or bin_m <= 0:
+        return None
+    curve = SpeedCurve(length_m=length, bin_m=bin_m)
+    curve._grow()
+    observations = raw.get("observations") or []
+    if isinstance(observations, list):
+        for index, bucket in enumerate(observations):
+            if index >= len(curve.observations) or not isinstance(bucket, list):
+                continue
+            curve.observations[index] = [float(value) for value in bucket[:9]]
+    apexes = []
+    for row in raw.get("apexes") or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 4:
+            continue
+        try:
+            apexes.append((float(row[0]), float(row[1]), float(row[2]), float(row[3])))
+        except (TypeError, ValueError):
+            continue
+    curve.apexes = apexes
+    try:
+        curve.peak_decel = float(raw.get("peak_decel") or 0.0)
+    except (TypeError, ValueError):
+        curve.peak_decel = 0.0
+    best = raw.get("best_time")
+    try:
+        curve.best_time = None if best is None else float(best)
+    except (TypeError, ValueError):
+        curve.best_time = None
+    # seen and stop_seen stay 0 so this session's samples are learned on top.
+    return curve
+
+
+def export_apexes(curve: SpeedCurve) -> list:
+    """Stops to write down, including a lap that has not crossed the line yet."""
+    merged: list = list(curve.apexes)
+    if len(curve.stop_buf) < 40:
+        return merged
+    scratch = SpeedCurve(length_m=curve.length_m, bin_m=curve.bin_m, apexes=list(merged))
+    _install_apexes(scratch, _lap_apexes(curve.stop_buf), authoritative=False)
+    return scratch.apexes
 
 
 def _sustained_decel(lap) -> float:
@@ -395,29 +544,38 @@ def pedal_target(
         # EASE is the only slide word. The mark stays in the centre.
         signed, kind = 0.0, "slide"
     elif phase in ("brake", "ready"):
-        # The brake cannot ask for more longitudinal grip than the circle
-        # has left. A full circle is not a firm brake. It is still the stop:
-        # zero would hide a car that is over the safe speed of a tighter
-        # part, including a first sighting whose yaw is already too fast.
-        # What fits is a light trail, on the brake side.
-        signed = -min(demand, long_left) / max(long_max, 1.0)
+        # Past the brake point the mark is the grip the corner has not used.
+        # A straight wheel is a full stop. The wheel and the lateral g take
+        # it down together, and it is gone at apex lock. It does not stay at
+        # the average deceleration of the stop, and it does not jump to STEADY.
+        signed = _trail_mark(long_left, long_max, steer, lat_g)
         straight = abs(steer) < 0.08 and abs(lat_g) < 0.50
         if phase == "ready" and brake >= BRAKE_IN_USE:
-            # He is already on the pedal. The preview would only flicker.
             signed, kind = 0.0, "coast"
         elif phase == "ready" and long_left >= 0.08 * long_max:
-            # A short preview, and only while the circle still has a brake in it.
             signed, kind = -0.32, "ready"
-        elif signed > -0.05:
-            # A full circle is not a firm brake, and it is not STEADY either
-            # while he is still over the safe speed. The trail stays on the
-            # brake side.
-            signed, kind = -0.16, "brake"
-        elif straight and signed > -0.42:
-            # Still on the straight, so this is the stop itself, not the trail.
+        elif straight and -0.42 < signed <= -0.05:
+            # LIFT is the trail once the wheel is turning, not a call on the straight.
             signed, kind = -0.55, "brake"
+        elif signed > -0.05:
+            # The circle is full before the wheel is at the apex. A firm brake
+            # does not fit, and silence would hide a car that is still too fast.
+            if abs(steer) < APEX_STEER * 0.85:
+                signed, kind = -0.16, "brake"
+            else:
+                signed, kind = 0.0, "clear"
         else:
             kind = "brake"
+    elif not _road_known(curve, dist_m, length_m) and (
+        abs(steer) < 0.10 and abs(lat_g) < 0.80 or brake >= BRAKE_IN_USE
+    ):
+        # Nothing learned in the brake lookahead. A straight FULL, or STEADY
+        # because the pedal is down, would be a guess about that corner.
+        signed, kind = 0.0, "clear"
+    elif brake >= BRAKE_IN_USE and (abs(steer) >= 0.12 or abs(lat_g) >= 0.8):
+        # The trail already ran out with the wheel. STEADY here was the snap
+        # when the stop was dropped while the pedal was still down.
+        signed, kind = 0.0, "clear"
     elif brake >= BRAKE_IN_USE:
         signed, kind = 0.0, "coast"
     else:
@@ -435,6 +593,27 @@ def pedal_target(
     # Full circle, and this sample is not a stop. A firm mark must not linger.
     drop_firm = word == "STEADY" and abs(lat_g) >= 1.20 and phase == "none"
     return Pedal(signed, word, reason, above, real, distance, safe, drop_firm)
+
+
+def _trail_mark(long_left: float, long_max: float, steer: float, lat_g: float) -> float:
+    """Brake left after the brake point. 0 is nothing, -1 is a full stop.
+
+    The circle is what lateral g has not used. The wheel takes the rest:
+    full at a straight wheel, nothing at apex lock. A loaded tyre cannot
+    still be a firm BRAKE.
+    """
+    circle = long_left / max(long_max, 1.0)
+    wheel = max(0.0, 1.0 - abs(steer) / APEX_STEER)
+    signed = -min(1.0, max(0.0, circle), wheel)
+    if abs(lat_g) >= 1.32 and signed < -0.28:
+        signed = -0.28
+    return signed
+
+
+def _road_known(curve: SpeedCurve | None, dist_m: float, length_m: float) -> bool:
+    if curve is None:
+        return False
+    return curve.known_ahead(dist_m, length_m)
 
 
 def _stopping_distance(speed: float, target: float, decel: float) -> float:
@@ -494,12 +673,7 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             travelled += step
         for apex_dist, apex_speed, entry_speed, apex_decel in curve.apexes:
             ahead = (apex_dist - dist) % length
-            if ahead > look or ahead < 8.0:
-                continue
-            # The last few metres, once the speed is already well below the
-            # entry, are the apex. Restarting BRAKE there flickers with the
-            # throttle. The warning belongs on the way in.
-            if ahead < 25.0 and speed < entry_speed - 8.0:
+            if ahead > look or ahead < 3.0:
                 continue
             safe = curve.v_safe(apex_dist, lat_limit, share)
             target = apex_speed if safe is None else min(apex_speed, safe)
@@ -682,6 +856,8 @@ class RearSlide:
 
 def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -> tuple[str, str]:
     """The word is this pedal. READY is a brake target whose point is still ahead."""
+    if kind == "clear":
+        return "", ""
     if kind == "slide":
         return "EASE", "slide"
     if kind == "ready":
@@ -717,6 +893,12 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     # A computed brake replaces a throttle word at once. The warning has to
     # show while his foot is still on the power. Waiting the tenth kept MORE
     # up over a straight that was already too fast.
+    if isinstance(shown, Pedal) and raw.word == "" and shown.word in ("MORE", "FULL", "GENTLE", "STEADY", "READY"):
+        # The road ahead is not known. Do not leave MORE or STEADY up over that.
+        latch.plan_pedal = raw
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return raw
     if isinstance(shown, Pedal) and shown.signed > 0.05 and raw.signed < -0.05:
         # A computed brake replaces a throttle word at once. MORE must not
         # sit on a straight that is already over the safe speed.
@@ -737,8 +919,8 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     if (
         isinstance(shown, Pedal)
         and shown.signed <= -0.42
-        and raw.word == "LIFT"
-        and -0.30 < raw.signed <= -0.05
+        and raw.word in ("LIFT", "")
+        and raw.signed > -0.30
     ):
         # The circle can only take a trail now. The firm mark does not sit
         # through the tenth while the tyres are already full.
@@ -939,6 +1121,8 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
 
 
 def _kind(pedal: Pedal) -> str:
+    if pedal.word == "":
+        return "clear"
     if pedal.word == "READY":
         return "ready"
     if pedal.word == "EASE":

@@ -72,7 +72,7 @@ def _state(name: str):
         assert state.reason == "slide"
         assert state.target_brake == 0.0 and state.target_throttle == 0.0
         return state
-    return hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
+    return hud_state(speed_mps=40, lap_dist_m=200, length_m=4000, brake=0, points=[POINT], learning=True)
 
 
 def _pedal(state, **overrides):

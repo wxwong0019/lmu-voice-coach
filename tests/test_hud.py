@@ -23,11 +23,11 @@ def _state(dist: float, speed: float = 50, brake: float = 0.0) -> str:
 
 
 def test_phases_count_down_then_brake_then_throttle():
-    # Nothing ahead on the straight. The pedal is throttle, and the word matches it.
+    # The corner is a full lap away and has not been driven. Do not call that FULL.
     straight = hud_state(speed_mps=50, lap_dist_m=900, length_m=4000, brake=0, points=[_point()])
-    assert straight.phase == "throttle"
-    assert straight.headline == "FULL"
-    assert straight.target_throttle > 0.9
+    assert straight.phase == "neutral"
+    assert straight.headline == ""
+    assert straight.target_throttle == 0.0
     assert straight.target_brake == 0.0
     approach = hud_state(speed_mps=50, lap_dist_m=490, length_m=4000, brake=0, points=[_point()])
     assert approach.headline in ("READY", "BRAKE")
@@ -292,10 +292,9 @@ def test_the_target_line_eases_instead_of_jumping():
 
 def test_learning_lap_still_shows_speed():
     state = hud_state(speed_mps=40, lap_dist_m=10, length_m=4000, brake=0, points=[], learning=True)
-    assert state.phase == "learning"
-    assert state.headline == "FULL"
-    assert state.target_throttle >= 0.99
-    assert state.show_pedal
+    # Nothing is learned ahead, so the word stays blank. The speed is still there.
+    assert state.phase == "neutral"
+    assert state.headline == ""
     assert state.speed_text == "144"
 
 

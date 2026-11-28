@@ -151,9 +151,14 @@ def test_v028_always_has_a_pedal_target_on_track():
             continue
         session.feed(sample)
         state = session._last_hud
-        assert state is not None and state.show_pedal
+        assert state is not None
+        if state.headline == "":
+            assert state.phase == "neutral"
+        else:
+            assert state.show_pedal
         defined = (
-            state.target_brake > 0.02
+            state.headline == ""
+            or state.target_brake > 0.02
             or state.target_throttle > 0.02
             or state.headline in ("STEADY", "EASE", "WAIT", "GENTLE", "MORE", "FULL", "BRAKE", "LIFT", "READY")
         )
@@ -171,9 +176,14 @@ def test_v028_always_has_a_pedal_target_on_track():
             if stable_since is None:
                 stable_since = sample.t
             if sample.t - stable_since >= 1.2:
-                assert state.target_throttle >= 0.90
-                assert state.headline == "FULL"
-                checked += 1
+                # A straight with no learned corner ahead stays quiet.
+                # A straight that does speak is full throttle, not MORE.
+                if state.headline == "":
+                    checked += 1
+                else:
+                    assert state.target_throttle >= 0.90
+                    assert state.headline == "FULL"
+                    checked += 1
         else:
             stable_since = None
     assert checked > 50
@@ -218,11 +228,12 @@ def test_v029_markers_and_no_full_chatter():
             chosen = nearest.get(stamp)
             if chosen is None or abs(sample.t - stamp) < abs(chosen[0].t - stamp):
                 nearest[stamp] = (sample, state)
-    # Dead straight at 200 km/h. A little rear slip spends some of the circle,
-    # and the word is still full throttle.
+    # Dead straight at 200 km/h. If that stretch is not learned yet, the card
+    # stays quiet. If it speaks, the word is full throttle.
     straight = nearest[670.553][1]
-    assert straight.target_throttle >= 0.80
-    assert straight.headline == "FULL"
+    assert straight.headline in ("", "FULL")
+    if straight.headline == "FULL":
+        assert straight.target_throttle >= 0.80
     # Stable fast exit, about a tenth of lock and under 1 g. Not a coast.
     sweeper = nearest[714.832][1]
     assert sweeper.target_throttle >= 0.55

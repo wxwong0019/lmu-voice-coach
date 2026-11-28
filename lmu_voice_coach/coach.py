@@ -270,6 +270,8 @@ class CoachSession:
         self._spin_seen = False
         self._off_seen = False
         self.builder.reset_lap()
+        self._speed_curve = None
+        self._curve_dirty = False
         self.status_note = "New car or track. Learning the first laps."
 
     def _cue(self, text: str, kind: str, sample: Sample, corner: CornerMetrics | None = None, dist_m: float | None = None) -> Cue:
