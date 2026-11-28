@@ -140,6 +140,7 @@ class SessionRecorder:
                 "head": headline,
                 "agg": self._aggression,
                 **({} if mark is None else {"mark": round(float(mark), 3)}),
+                **({"vclass": sample.vehicle_class} if getattr(sample, "vehicle_class", "") else {}),
             }
         )
         if phase and phase != self._phase:
@@ -249,6 +250,7 @@ def _sample_from_row(row: dict) -> Sample:
         lat_g=float(row.get("gg") or 0.0),
         abs_active=bool(row.get("abs")),
         shown_mark=float(row["mark"]) if "mark" in row and row["mark"] is not None else None,
+        vehicle_class=str(row.get("vclass") or ""),
     )
 
 

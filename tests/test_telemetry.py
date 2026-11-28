@@ -103,6 +103,52 @@ def test_named_lmu_data_mapping_parses_on_windows():
         kernel32.CloseHandle(handle)
 
 
+def test_lmu_class_comes_from_scoring_and_lmgt3_is_not_lmp2():
+    from lmu_voice_coach.hud import CLASS_G, class_from_telemetry
+
+    data = LMUObjectOut()
+    data.generic.gameVersion = 1300
+    data.telemetry.activeVehicles = 1
+    data.telemetry.playerHasVehicle = True
+    data.telemetry.playerVehicleIdx = 0
+    vehicle = data.telemetry.telemInfo[0]
+    vehicle.mID = 23
+    vehicle.mElapsedTime = 12.0
+    vehicle.mLapNumber = 1
+    vehicle.mVehicleName = b"United Autosports 2025 #23:ELMS"
+    vehicle.mTrackName = b"Algarve International Circuit"
+    vehicle.mLocalVel.z = 40.0
+    vehicle.mGear = 4
+    vehicle.mEngineRPM = 7000
+    info = data.scoring.scoringInfo
+    info.mTrackName = b"Algarve International Circuit"
+    info.mLapDist = 4635.0
+    info.mNumVehicles = 1
+    info.mInRealtime = True
+    info.mGamePhase = 5
+    scoring = data.scoring.vehScoringInfo[0]
+    scoring.mID = 23
+    scoring.mLapDist = 200.0
+    scoring.mIsPlayer = True
+    scoring.mVehicleClass = b"LMGT3"
+    scoring.mCountLapFlag = 2
+    result = parse_lmu_buffer(_blob(data))
+    sample = result.sample
+    assert sample is not None
+    assert sample.vehicle_class == "LMGT3"
+    assert sample.car.startswith("United Autosports")
+    label, budget = class_from_telemetry(sample.vehicle_class, sample.car)
+    assert label == "LMGT3"
+    assert budget == "gt3"
+    assert CLASS_G[budget] == CLASS_G["gt3"]
+    # No class in the shared memory: the name is the fallback, and this name is GT3.
+    empty_label, empty_budget = class_from_telemetry("", sample.car)
+    assert empty_label == "GT3"
+    assert empty_budget == "gt3"
+    assert class_from_telemetry("", "Oreca 07") == ("LMP2", "lmp2")
+    assert class_from_telemetry("Hypercar", "anything")[1] == "hypercar"
+
+
 def test_lmu_layout_size_matches_the_published_mapping():
     # S397 SharedMemoryInterface, pack 4, as checked by community readers
     # (KoDriver / ApexTrace): 324820 bytes, scoring at 1632, telemetry at 128464.

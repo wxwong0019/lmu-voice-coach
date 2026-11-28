@@ -68,6 +68,7 @@ class Engine:
         self._thread: threading.Thread | None = None
         self._replay: ReplayClock | None = None
         self._loaded_key = ""
+        self._class_logged = ""
         self._saved_laps = -1
         self._last_status = ""
         self._last_diagnostics = ""
@@ -208,6 +209,7 @@ class Engine:
                     return
                 if sample is not None and self.settings.coaching:
                     self._ensure_reference(sample.track, sample.car)
+                    self._note_class(sample)
                     phrases = self.session.feed(sample)
                     self._store_cues(sample)
                     self._store_curve(sample)
@@ -307,11 +309,11 @@ class Engine:
         if saved_curve is None and loaded is not None:
             # best_laps.json is the lap they already drove. Build the brake map
             # from it once, so the first start of this version is not blank.
-            from .hud import CLASS_G, car_class
+            from .hud import CLASS_G, class_from_telemetry
             from .plan import curve_from_trace
 
             trace, lap_time = loaded
-            seeded = curve_from_trace(trace, CLASS_G[car_class(car)][1] * 9.81)
+            seeded = curve_from_trace(trace, CLASS_G[class_from_telemetry("", car)[1]][1] * 9.81)
             if seeded is not None:
                 seeded.best_time = lap_time
                 saved_curve = seeded
@@ -580,6 +582,16 @@ class Engine:
             self._cum_id = identity
             self._cum = cumulative_time(ref)
         return self._cum
+
+    def _note_class(self, sample) -> None:
+        """Log the class the game reported. The name is only used when that field is empty."""
+        from .hud import class_from_telemetry
+
+        label, budget = class_from_telemetry(getattr(sample, "vehicle_class", ""), sample.car)
+        if label == self._class_logged:
+            return
+        self._class_logged = label
+        self._log(f"Car class {label}, braking budget {budget}.")
 
     def _log(self, text: str) -> None:
         log_line(text, self.store.root)

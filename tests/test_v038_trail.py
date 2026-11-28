@@ -43,17 +43,20 @@ def _call(**overrides):
 
 def test_a_slow_straight_stop_stays_bound_and_says_lift():
     # 21 m/s is within 4 m/s of the 18 m/s apex, so the old card dropped the
-    # stop and went blank. He is still above the target, so the straight
-    # wheel stays a real brake, and the bar stays up.
-    still_fast = _call(speed_mps=21.0, dist_m=732.0, steer=0.04, lat_g=0.3, brake=0.69)
-    assert still_fast.bound, still_fast
-    assert still_fast.word == "BRAKE", still_fast.word
+    # stop and went blank. Little speed is left, so the straight-line mark
+    # has already fallen, and the bar stays up.
+    still_there = _call(speed_mps=21.0, dist_m=732.0, steer=0.04, lat_g=0.3, brake=0.69)
+    assert still_there.bound, still_there
+    assert still_there.word == "LIFT", still_there.word
+    assert still_there.signed > -0.42
+    fast = _call(speed_mps=40.0, dist_m=700.0, steer=0.0, lat_g=0.1, brake=0.0)
+    assert fast.word == "BRAKE", fast.word
     close = hud_state(
         speed_mps=21.0, lap_dist_m=738.5, length_m=4536.0, brake=0.69,
         points=[], steer=0.04, lat_g=0.3, throttle=0.0, now_t=1.0,
         aggression=0.95, lat_limit_g=1.55, decel_g=1.65, curve=_stop_curve(),
     )
-    assert close.in_stop and close.show_pedal and close.headline == "BRAKE"
+    assert close.in_stop and close.show_pedal and close.headline == "LIFT"
     # At the apex speed, on a near-straight wheel, still on the brakes: LIFT.
     call = _call(speed_mps=17.0, dist_m=732.0, steer=0.04, lat_g=0.3, brake=0.69)
     assert call.bound, call
@@ -294,7 +297,7 @@ def test_fuji_blank_file_trails_instead_of_clearing():
                 seen[zone]["brake"] = True
             if state.headline == "LIFT" and state.target_brake > 0.05:
                 seen[zone]["lift"] = True
-            if item.brake >= 0.2 and state.in_stop and state.target_brake > 0.05:
+            if state.in_stop and state.headline in ("BRAKE", "LIFT") and state.target_brake > 0.05:
                 row = seen[zone]
                 row["high"] = state.target_brake if row["high"] is None else max(row["high"], state.target_brake)
                 row["low"] = state.target_brake if row["low"] is None else min(row["low"], state.target_brake)

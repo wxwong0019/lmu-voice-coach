@@ -157,13 +157,15 @@ class CoachSession:
         """'Brake', the target speed, and 'throttle'. Long tips stay in chatty."""
         if sample.track_length_m <= 100:
             return []
-        from .hud import CLASS_G, CueLatch, car_class, hud_state, refresh_cues, voice_events
+        from .hud import CLASS_G, CueLatch, class_from_telemetry, hud_state, refresh_cues, voice_events
 
         points = refresh_cues(self, sample)
         from .hud import _active
 
         extra = 0.0
         off = self.off_track.active
+        budget = class_from_telemetry(getattr(sample, "vehicle_class", ""), sample.car)[1]
+        long_g, lat_g = CLASS_G[budget]
         if points:
             chosen, _to_brake, to_apex, _to_throttle = _active(points, sample.lap_dist_m, sample.track_length_m)
             extra = self._brake_earlier.get(chosen.name, 0.0)
@@ -200,8 +202,8 @@ class CoachSession:
             reference_throttle=ref_throttle,
             reference_speed=ref_speed,
             aggression=getattr(self.settings, "aggression", 0.85),
-            lat_limit_g=CLASS_G[car_class(sample.car)][1],
-            decel_g=CLASS_G[car_class(sample.car)][0],
+            lat_limit_g=lat_g,
+            decel_g=long_g,
             curve=getattr(self, "_speed_curve", None),
             throttle_delay_m=self._throttle_delay.get(chosen.name, 0.0) if points else 0.0,
             force_gentle=bool(points and chosen.name in self._throttle_gentle),

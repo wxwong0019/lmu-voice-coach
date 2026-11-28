@@ -345,7 +345,7 @@ def _lead_extra(session, points, dist: float, length: float) -> float:
 
 def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | None = None) -> OverlayInputs:
     """Read the session once. Call this from the paint step, not from feed()."""
-    from .hud import CLASS_G, car_class, hud_state, learned_max_decel, refresh_cues
+    from .hud import CLASS_G, class_from_telemetry, hud_state, learned_max_decel, refresh_cues
 
     last_tip = session.last_tip or ""
     age = None
@@ -383,8 +383,8 @@ def gather_overlay(session, sample, settings: Settings, cumtime: list[float] | N
         max_decel=max_decel,
         lead_s=getattr(settings, "brake_lead_s", 0.5),
         aggression=getattr(settings, "aggression", 0.85),
-        lat_limit_g=CLASS_G[car_class("" if sample is None else sample.car)][1],
-        decel_g=CLASS_G[car_class("" if sample is None else sample.car)][0],
+        lat_limit_g=CLASS_G[class_from_telemetry("" if sample is None else getattr(sample, "vehicle_class", ""), "" if sample is None else sample.car)[1]][1],
+        decel_g=CLASS_G[class_from_telemetry("" if sample is None else getattr(sample, "vehicle_class", ""), "" if sample is None else sample.car)[1]][0],
         curve=getattr(session, "_speed_curve", None),
         extra_m=_lead_extra(session, points, dist, length),
         throttle=0.0 if sample is None else sample.throttle,

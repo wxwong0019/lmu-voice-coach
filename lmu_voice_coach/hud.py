@@ -32,16 +32,45 @@ CLASS_G = {
     "gt3": (1.65, 1.55),
 }
 
+# Telemetry strings, longest first so LMGT3 is not read as GT3.
+_CLASS_FIELD = (
+    ("lmgt3", "LMGT3", "gt3"),
+    ("lmdh", "LMDh", "hypercar"),
+    ("lmh", "LMH", "hypercar"),
+    ("hypercar", "Hypercar", "hypercar"),
+    ("lmp2", "LMP2", "lmp2"),
+    ("lmp3", "LMP3", "lmp2"),
+    ("gte", "GTE", "gte"),
+    ("gt3", "GT3", "gt3"),
+)
+
 
 def car_class(name: str) -> str:
+    """Budget key from the car name, used only when telemetry has no class."""
     text = (name or "").lower()
-    if any(token in text for token in ("hyper", "499", "963", "9x8", "v-series")):
+    if any(token in text for token in ("hyper", "499", "963", "9x8", "v-series", "lmdh", "lmh")):
         return "hypercar"
-    if any(token in text for token in ("lmp2", "oreca")):
+    if any(token in text for token in ("lmp2", "lmp3", "oreca")):
         return "lmp2"
     if "gte" in text:
         return "gte"
     return "gt3"
+
+
+def class_from_telemetry(vehicle_class: str, car_name: str = "") -> tuple[str, str]:
+    """(label, budget key). The shared-memory class wins. An empty field uses the name.
+
+    LMGT3 uses the GT3 braking budget. The label stays LMGT3 so the log shows
+    what the game said.
+    """
+    field = (vehicle_class or "").strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+    if field:
+        for token, label, budget in _CLASS_FIELD:
+            if token in field:
+                return label, budget
+    budget = car_class(car_name)
+    label = {"hypercar": "Hypercar", "lmp2": "LMP2", "gte": "GTE", "gt3": "GT3"}[budget]
+    return label, budget
 
 
 @dataclass
@@ -372,7 +401,7 @@ def hud_state(
     """
     del reference_brake, max_decel, lead_s, extra_m, previous_steer
     del throttle_delay_m, reference_throttle, force_gentle, gear
-    from .plan import Pedal, RearSlide, _label, curve_from_points, hold_pedal, pedal_target, ramp_positive
+    from .plan import Pedal, RearSlide, _label, curve_from_points, pedal_target, ramp_positive, steady_pedal
 
     speed_text = str(display_speed(max(0.0, speed_mps), unit))
     if latch is not None and now_t is not None and latch.frame_t == now_t and isinstance(latch.cached, HudState):
@@ -425,21 +454,10 @@ def hud_state(
             rear_loose=rear_loose,
         )
         raw = ramp_positive(latch, now_t, raw, lat_g, steer)
-        shown = hold_pedal(latch, now_t, raw)
-        # A throttle label cannot survive the brake pedal or a loose rear.
-        # If the plan has already computed a brake, that replaces the throttle
-        # word at once. It does not replace a coast or a brake word, so a yaw
-        # wobble while he is already braking cannot rename the card every frame.
-        if shown.signed > 0.0 and brake >= 0.08 and raw.signed < -0.05:
-            shown = raw
-            if latch is not None:
-                latch.plan_pedal = shown
-        elif shown.signed > 0.0 and brake >= 0.08 and raw.bound:
-            # This braking is the stop. Keep its trail, including a mark of 0.
-            shown = raw
-            if latch is not None:
-                latch.plan_pedal = shown
-        elif shown.signed > 0.0 and brake >= 0.08:
+        shown = steady_pedal(latch, now_t, raw)
+        # A throttle label cannot survive a pedal that is not this stop.
+        # The stop itself is already in `shown`; replacing it here flashed LIFT.
+        if shown.signed > 0.0 and brake >= 0.08 and not shown.bound:
             # The pedal is down and this is not the stop. Do not rename it to STEADY.
             shown = Pedal(0.0, "", "", shown.above, False, shown.distance_m, shown.safe_mps)
             if latch is not None:
@@ -678,7 +696,7 @@ def estimate_cues(samples, car: str = "") -> list[CuePoint]:
     if len(usable) < 12:
         return []
     length = usable[-1].track_length_m
-    decel_g, lat_g = CLASS_G[car_class(car or usable[-1].car)]
+    decel_g, lat_g = CLASS_G[class_from_telemetry(getattr(usable[-1], "vehicle_class", ""), car or usable[-1].car)[1]]
     decel = decel_g * 9.81 * BEGINNER_DECEL
     lat_limit = lat_g * 9.81
     observed = 0.0
@@ -873,7 +891,7 @@ def refresh_cues(session, sample) -> list[CuePoint]:
         session._speed_curve = learn_curve(
             getattr(session, "_speed_curve", None),
             samples,
-            CLASS_G[car_class(getattr(sample, "car", ""))][1] * 9.81,
+            CLASS_G[class_from_telemetry(getattr(sample, "vehicle_class", ""), getattr(sample, "car", ""))[1]][1] * 9.81,
         )
         session._speed_curve = learn_stops(session._speed_curve, samples)
         session._curve_dirty = True

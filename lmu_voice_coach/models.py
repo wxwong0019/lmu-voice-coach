@@ -82,6 +82,8 @@ class Sample:
     source: str = ""
     # Signed mark the card was showing when this sample was written. Empty on older files.
     shown_mark: float | None = None
+    # Scoring vehicle class, for example LMGT3. Empty on older files and on rF2.
+    vehicle_class: str = ""
 
 
 @dataclass(slots=True)

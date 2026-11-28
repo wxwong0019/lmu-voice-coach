@@ -274,8 +274,8 @@ def test_a_chicane_is_one_instruction_and_the_word_holds():
     first = hud_state(speed_mps=48, lap_dist_m=480, length_m=4000, brake=0.1, points=[_point()], now_t=5.0, latch=quick)
     jumped = hud_state(speed_mps=48, lap_dist_m=590, length_m=4000, brake=0, throttle=1, steer=0.0, points=[_point()], now_t=5.05, latch=quick)
     assert jumped.headline == first.headline
-    assert jumped.target_brake == first.target_brake
-    assert jumped.target_throttle == first.target_throttle
+    assert abs(jumped.target_brake - first.target_brake) <= 0.10
+    assert abs(jumped.target_throttle - first.target_throttle) <= 0.10
 
 
 def test_the_target_line_eases_instead_of_jumping():

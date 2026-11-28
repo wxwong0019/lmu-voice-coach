@@ -35,7 +35,7 @@ def test_saved_stops_brake_on_the_first_lap_of_a_new_session(tmp_path):
 
     call = pedal_target(
         speed_mps=70.0,
-        dist_m=560.0,
+        dist_m=590.0,
         length_m=4536.0,
         curve=engine.session._speed_curve,
         brake=0.0,
@@ -129,7 +129,7 @@ def test_the_card_brakes_from_apexes_alone():
     curve.apexes = [(740.0, 18.0, 70.0, 14.0)]
     curve.peak_decel = 16.0
     state = hud_state(
-        speed_mps=70, lap_dist_m=560, length_m=4536, brake=0.0, points=[],
+        speed_mps=70, lap_dist_m=590, length_m=4536, brake=0.0, points=[],
         steer=0.0, lat_g=0.1, throttle=1.0, now_t=1.0,
         aggression=0.95, lat_limit_g=1.55, decel_g=1.65, curve=curve,
     )
@@ -149,7 +149,9 @@ def test_a_gentle_stop_is_called_where_it_starts_and_not_early():
         lat_limit_g=1.55, decel_g=1.65,
     )
     early = pedal_target(dist_m=400.0, **common)
-    at_the_point = pedal_target(dist_m=560.0, **common)
+    # The point is the car's peak braking from the speed he has now, not the
+    # gentle average of that one stop. From 70 m/s that is about 160 m out.
+    at_the_point = pedal_target(dist_m=850.0, **common)
     assert early.word == ""
     assert at_the_point.word == "BRAKE"
 

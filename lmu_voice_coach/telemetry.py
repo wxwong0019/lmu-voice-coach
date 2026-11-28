@@ -218,6 +218,7 @@ def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
         count_lap=int(scoring.mCountLapFlag) if scoring is not None else 2,
         track=cstr(info.mTrackName) or cstr(vehicle.mTrackName),
         car=cstr(vehicle.mVehicleName),
+        vehicle_class=cstr(scoring.mVehicleClass) if scoring is not None else "",
         x=float(vehicle.mPos.x),
         y=float(vehicle.mPos.y),
         z=float(vehicle.mPos.z),
@@ -402,6 +403,7 @@ def _sample_from_parts(**kwargs) -> Sample:
         lat_g=float(kwargs.get("lat_g", 0.0)),
         abs_active=kwargs["abs_active"],
         source=kwargs["source"],
+        vehicle_class=str(kwargs.get("vehicle_class") or ""),
     )
 
 
