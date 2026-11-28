@@ -118,6 +118,26 @@ def test_overslow_moves_toward_nothing_but_stays_lift():
     assert -turned.signed <= -under.signed + 1e-9
 
 
+def test_a_passed_fast_apex_does_not_lift_a_slower_stop_still_ahead():
+    # 2721 m is already behind him at 42.9 m/s. 2847 m still wants 12.5 m/s.
+    # He is at 38 m/s on a straight wheel, so the passed apex looks "slow
+    # enough" and the one ahead does not. The card stays on the firm brake.
+    curve = SpeedCurve(length_m=4536.0)
+    curve.apexes = [
+        (2721.0, 42.9, 62.4, 13.1),
+        (2847.0, 12.5, 62.4, 9.2),
+    ]
+    curve.peak_decel = 16.0
+    call = pedal_target(
+        speed_mps=38.0, dist_m=2735.0, length_m=4536.0, curve=curve,
+        brake=0.5, lat_g=0.05, slip=0.2, steer=0.0, throttle=0.0,
+        off_track=False, aggression=0.95, lat_limit_g=1.55, decel_g=1.65,
+    )
+    assert call.bound
+    assert call.word == "BRAKE", call.word
+    assert call.signed <= -0.42
+
+
 def test_the_pedal_coming_up_ends_the_stop():
     call = _call(speed_mps=16.0, dist_m=730.0, steer=0.05, brake=0.0, throttle=0.4)
     assert not call.bound
@@ -231,10 +251,13 @@ def test_preloaded_replays_keep_the_trail_on_the_card():
                 and item.speed_mps <= state.target_mps
                 and state.headline != "EASE"
             ):
-                assert state.headline == "LIFT", (
+                # LIFT when this corner's speed is met. BRAKE when a slower stop
+                # is still ahead: the target on the card can be the apex just passed.
+                assert state.headline in ("LIFT", "BRAKE"), (
                     path.name, round(item.lap_dist_m), state.headline, state.target_brake, state.target_mps,
                 )
-                overslow += 1
+                if state.headline == "LIFT":
+                    overslow += 1
             if (
                 previous is not None
                 and state.in_stop

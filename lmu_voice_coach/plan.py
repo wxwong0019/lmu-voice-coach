@@ -641,14 +641,21 @@ def pedal_target(
         # has reached the apex target.
         bound = True
         signed = _trail_mark(long_left, long_max, steer, lat_g)
+        decel_cap = long_max
+        if curve is not None and curve.peak_decel > 1.0:
+            decel_cap = min(long_max, curve.peak_decel)
         if (
             phase == "brake"
             and brake >= BRAKE_IN_USE
             and safe > 0.0
             and speed_mps <= safe
+            and not _slower_stop_still_ahead(
+                speed_mps, dist_m, length_m, curve, decel_cap, lat_limit, share,
+            )
         ):
-            # Already at the corner speed, still on the brakes. Ask him to
-            # release and carry speed. The wheel can only take the mark lower.
+            # Already at the corner speed, still on the brakes, and no slower
+            # stop is still in front of him. Ask him to release and carry speed.
+            # The wheel can only take the mark lower.
             signed = max(signed, _release_mark(speed_mps, safe))
             kind = "trail" if signed > -0.05 else "brake"
         elif phase == "ready" and brake >= BRAKE_IN_USE:
@@ -682,6 +689,35 @@ def pedal_target(
     # Full circle, and this sample is not a stop. A firm mark must not linger.
     drop_firm = word == "STEADY" and abs(lat_g) >= 1.20 and phase == "none"
     return Pedal(signed, word, reason, above, real, distance, safe, drop_firm, bound)
+
+
+def _slower_stop_still_ahead(speed, dist, length, curve, decel, lat_limit, share) -> bool:
+    """A stop in front of the car still wants a lower speed.
+
+    The apex just passed can already be at its own target while the car is
+    still braking for a slower one ahead. Releasing on the passed apex is a
+    lift in the middle of that stop.
+    """
+    if curve is None or length <= 0:
+        return False
+    for apex_dist, apex_speed, entry_speed, apex_decel in curve.apexes:
+        if apex_decel < 4.0:
+            continue
+        ahead = (apex_dist - dist) % length
+        if ahead > length * 0.5 or ahead < 8.0:
+            continue
+        safe = curve.v_safe(apex_dist, lat_limit, share)
+        target = apex_speed if safe is None else min(apex_speed, safe)
+        if speed <= target + 1.0:
+            continue
+        used = min(decel, apex_decel)
+        gap = _stopping_distance(entry_speed, target, used)
+        if speed > entry_speed + 1.0 and entry_speed > target + 12.0:
+            gap += _stopping_distance(speed, entry_speed, decel)
+        gap += speed * REACTION_LEAD_S
+        if 8.0 <= ahead <= gap:
+            return True
+    return False
 
 
 def _release_mark(speed: float, target: float) -> float:
@@ -1101,9 +1137,10 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
         return raw
-    if shown.bound and raw.bound and shown.signed <= 0.05:
+    if shown.bound and raw.bound and shown.signed <= 0.05 and raw.signed > -0.42:
         # This stop's mark only falls. A tenth is noise. A larger step shows
-        # now, and a later open circle cannot put the firm brake back.
+        # now, and the wheel opening cannot put the firm brake back.
+        # A raw firm brake is a slower stop still ahead, so it is not this rule.
         if raw.signed > shown.signed + (HYSTERESIS - 1e-9):
             # Stay on LIFT once the trail is under that line. Clearing the word
             # while the pedal is still down is the blank card.
