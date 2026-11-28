@@ -37,6 +37,9 @@ REAR_SLIP_SLIDE = 3.5
 # Apex lock. The exit ceiling is a little throttle here, and full when the
 # wheel is straight.
 APEX_STEER = 0.55
+# The stop stays this far past the apex so the trail can finish. Further
+# than this, a pedal that is still down is not this stop.
+TRAIL_PAST_M = 40.0
 # How fast the exit mark may rise, per second. Slow enough to walk
 # GENTLE, then MORE, then FULL.
 EXIT_RAMP_PER_S = 0.65
@@ -569,6 +572,8 @@ class Pedal:
     distance_m: float
     safe_mps: float
     drop_firm: bool = False
+    # Still this stop. The bar stays up through the trail, including at 0.
+    bound: bool = False
 
 
 def pedal_target(
@@ -618,10 +623,12 @@ def pedal_target(
     phase, demand, distance, safe = _binding(
         speed_mps, dist_m, length_m, curve, lat_limit, share, long_max,
         yaw_rate=yaw_rate if agree else 0.0,
+        brake=brake,
     )
     above = safe > 0.0 and speed_mps > safe + 1.0
     real = phase in ("brake", "ready") and above
     push = front_push(steer, yaw_rate, speed_mps, front_slip, slip, lat_g) and real
+    bound = False
 
     if off_track or slip > 6.0 or (loose and not push):
         # EASE is the only slide word. The mark stays in the centre.
@@ -629,25 +636,29 @@ def pedal_target(
     elif phase in ("brake", "ready"):
         # Past the brake point the mark is the grip the corner has not used.
         # A straight wheel is a full stop. The wheel and the lateral g take
-        # it down together, and it is gone at apex lock. It does not stay at
-        # the average deceleration of the stop, and it does not jump to STEADY.
+        # it down together: BRAKE, then LIFT, then 0 at apex lock. The bar
+        # stays up for the whole stop. It does not clear because the speed
+        # has reached the apex target.
+        bound = True
         signed = _trail_mark(long_left, long_max, steer, lat_g)
-        straight = abs(steer) < 0.08 and abs(lat_g) < 0.50
-        if phase == "ready" and brake >= BRAKE_IN_USE:
-            # He is already on the pedal. STEADY here was the snap.
-            signed, kind = 0.0, "clear"
+        if (
+            phase == "brake"
+            and brake >= BRAKE_IN_USE
+            and safe > 0.0
+            and speed_mps <= safe
+        ):
+            # Already at the corner speed, still on the brakes. Ask him to
+            # release and carry speed. The wheel can only take the mark lower.
+            signed = max(signed, _release_mark(speed_mps, safe))
+            kind = "trail" if signed > -0.05 else "brake"
+        elif phase == "ready" and brake >= BRAKE_IN_USE:
+            # The point is still ahead. This braking is not the stop.
+            signed, kind, bound = 0.0, "clear", False
         elif phase == "ready" and long_left >= 0.08 * long_max:
             signed, kind = -0.32, "ready"
-        elif straight and -0.42 < signed <= -0.05:
-            # LIFT is the trail once the wheel is turning, not a call on the straight.
-            signed, kind = -0.55, "brake"
         elif signed > -0.05:
-            # The circle is full before the wheel is at the apex. A firm brake
-            # does not fit, and silence would hide a car that is still too fast.
-            if abs(steer) < APEX_STEER * 0.85:
-                signed, kind = -0.16, "brake"
-            else:
-                signed, kind = 0.0, "clear"
+            # Apex lock, or the circle is full. The mark is 0 and the bar stays.
+            kind = "trail"
         else:
             kind = "brake"
     elif not _road_known(curve, dist_m, length_m) and (
@@ -668,13 +679,19 @@ def pedal_target(
         else:
             kind = "go"
     word, reason = _label(signed, kind, real, above, distance)
-    straight = abs(steer) < 0.08 and abs(lat_g) < 0.50
-    if word == "LIFT" and straight:
-        # LIFT is the trail once the wheel is turning, not a call on the straight.
-        word, signed = "BRAKE", min(signed, -0.50)
     # Full circle, and this sample is not a stop. A firm mark must not linger.
     drop_firm = word == "STEADY" and abs(lat_g) >= 1.20 and phase == "none"
-    return Pedal(signed, word, reason, above, real, distance, safe, drop_firm)
+    return Pedal(signed, word, reason, above, real, distance, safe, drop_firm, bound)
+
+
+def _release_mark(speed: float, target: float) -> float:
+    """Light brake once he is already at the corner speed. Closer to 0 the slower he is.
+
+    The word for this band is LIFT: release the pedal and carry the speed.
+    It stays above the LIFT line so the bar does not vanish.
+    """
+    under = max(0.0, target - speed)
+    return -max(0.08, 0.28 - min(0.20, under * 0.02))
 
 
 def _trail_mark(long_left: float, long_max: float, steer: float, lat_g: float) -> float:
@@ -706,7 +723,7 @@ def _stopping_distance(speed: float, target: float, decel: float) -> float:
     return (speed * speed - target * target) / (2.0 * decel)
 
 
-def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0):
+def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0, brake=0.0):
     """Where peak decel must begin, and the decel the mark should show now.
 
     The word is not 'the average from here is already half the budget'. That
@@ -758,16 +775,18 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
                 consider(travelled, _target_speed(curve, ahead_dist, safe))
             travelled += step
         for apex_dist, apex_speed, entry_speed, apex_decel in curve.apexes:
-            ahead = (apex_dist - dist) % length
-            if ahead > look or ahead < 3.0:
+            raw_ahead = (apex_dist - dist) % length
+            # Positive before the apex, negative just after it. A full-lap
+            # wrap is not "3 m short of the apex".
+            ahead = raw_ahead if raw_ahead <= length * 0.5 else raw_ahead - length
+            if ahead > look or ahead < -TRAIL_PAST_M:
                 continue
             safe = curve.v_safe(apex_dist, lat_limit, share)
             target = apex_speed if safe is None else min(apex_speed, safe)
-            if speed <= target + MIN_GAP_MPS:
-                continue
             if apex_decel < 4.0:
                 # The onset was not a real stop. Keep the class budget.
-                consider(max(ahead, step), target)
+                if ahead >= 3.0:
+                    consider(max(ahead, step), target)
                 continue
             # The point stays where that stop started. Using the speed he has
             # already bled off would push it toward the apex as he brakes.
@@ -781,12 +800,22 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             gap += lead
             if ahead > gap:
                 continue
-            demand = (speed * speed - target * target) / (2.0 * ahead)
+            # Inside the stop. Being within 4 m/s of the apex speed, or within
+            # 3 m of the apex, used to drop the binding while the pedal was
+            # still down. Keep it until the pedal is up. The wheel takes the
+            # mark to 0; it does not clear the card.
+            pedal_down = brake >= BRAKE_IN_USE
+            if not pedal_down and (speed <= target + MIN_GAP_MPS or ahead < 3.0):
+                continue
+            if speed > target and ahead > 1.0:
+                demand = (speed * speed - target * target) / (2.0 * ahead)
+            else:
+                demand = 0.0
             slack = gap - ahead
             if best_slack is not None and slack <= best_slack:
                 continue
             best_slack = slack
-            best = ("pending", demand, ahead, target)
+            best = ("pending", demand, max(ahead, 0.0), target)
     live = _yaw_speed(speed, yaw_rate, lat_limit, share)
     if live is not None and speed > live + MIN_GAP_MPS:
         ahead = max(18.0, min(40.0, speed * 0.45))
@@ -944,6 +973,9 @@ def _label(signed: float, kind: str, real: bool, above: bool, distance: float) -
     """The word is this pedal. READY is a brake target whose point is still ahead."""
     if kind == "clear":
         return "", ""
+    if kind == "trail" and signed > -0.05:
+        # The trail has reached nothing. The bar stays, the word does not.
+        return "", "trail"
     if kind == "slide":
         return "EASE", "slide"
     if kind == "ready":
@@ -1028,7 +1060,7 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     # word over a slide, and it must follow LIFT/STEADY/EASE as the throttle moves.
     if sliding and isinstance(shown, Pedal) and shown.reason == "slide" and {shown.word, raw.word} <= {"EASE", "LIFT"}:
         # Slip crossing the big-slide line is the same moment. Keep the word up.
-        kept = Pedal(raw.signed, shown.word, "slide", raw.above, False, raw.distance_m, raw.safe_mps)
+        kept = Pedal(raw.signed, shown.word, "slide", raw.above, False, raw.distance_m, raw.safe_mps, bound=False)
         latch.plan_pedal = kept
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
@@ -1045,7 +1077,7 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         return raw
     if shown_sliding and sliding:
         # Stay on the slide word already showing. Slip wobble is not a new instruction.
-        latch.plan_pedal = Pedal(0.0, shown.word, "slide", raw.above, False, raw.distance_m, raw.safe_mps)
+        latch.plan_pedal = Pedal(0.0, shown.word, "slide", raw.above, False, raw.distance_m, raw.safe_mps, bound=False)
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
         return latch.plan_pedal
@@ -1069,6 +1101,29 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
         return raw
+    if shown.bound and raw.bound and shown.signed <= 0.05:
+        # This stop's mark only falls. A tenth is noise. A larger step shows
+        # now, and a later open circle cannot put the firm brake back.
+        if raw.signed > shown.signed + (HYSTERESIS - 1e-9):
+            # Stay on LIFT once the trail is under that line. Clearing the word
+            # while the pedal is still down is the blank card.
+            signed = raw.signed if raw.signed <= -0.08 else -0.08
+            word, reason = _label(signed, "brake", raw.real_brake, raw.above, raw.distance_m)
+            chosen = Pedal(
+                signed, word, reason, raw.above, raw.real_brake,
+                raw.distance_m, raw.safe_mps, bound=True,
+            )
+        else:
+            kind = "trail" if shown.signed > -0.05 else "brake"
+            word, reason = _label(shown.signed, kind, raw.real_brake, raw.above, raw.distance_m)
+            chosen = Pedal(
+                shown.signed, word, reason, raw.above, raw.real_brake,
+                raw.distance_m, raw.safe_mps, bound=True,
+            )
+        latch.plan_pedal = chosen
+        latch.plan_pending_signed = None
+        latch.plan_pending_t = None
+        return chosen
     if abs(raw.signed - shown.signed) < HYSTERESIS:
         latch.plan_pending_signed = None
         latch.plan_pending_t = None
@@ -1076,7 +1131,10 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         # Leaving a full brake does not walk back through READY. READY is only the way in.
         if shown.word in ("BRAKE", "LIFT") and word == "READY":
             word, reason = "LIFT", ""
-        updated = Pedal(shown.signed, word, reason, raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+        updated = Pedal(
+            shown.signed, word, reason, raw.above, raw.real_brake, raw.distance_m, raw.safe_mps,
+            bound=raw.bound,
+        )
         latch.plan_pedal = updated
         return updated
     pending = getattr(latch, "plan_pending_signed", None)
@@ -1100,7 +1158,7 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
 def _leaving_brake(shown, raw: Pedal) -> Pedal:
     """READY is only the way into a stop. Leaving BRAKE does not walk back through it."""
     if isinstance(shown, Pedal) and shown.word in ("BRAKE", "LIFT") and raw.word == "READY":
-        return Pedal(raw.signed, "LIFT", "", raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+        return Pedal(raw.signed, "LIFT", "", raw.above, raw.real_brake, raw.distance_m, raw.safe_mps, bound=raw.bound)
     return raw
 
 
@@ -1130,7 +1188,10 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
         # the fraction so the next frame can keep rising.
         if 0.0 < chosen.signed < 0.14:
             word, reason = _label(0.0, "grip", chosen.real_brake, chosen.above, chosen.distance_m)
-            chosen = Pedal(0.0, word, reason, chosen.above, chosen.real_brake, chosen.distance_m, chosen.safe_mps)
+            chosen = Pedal(
+                0.0, word, reason, chosen.above, chosen.real_brake, chosen.distance_m, chosen.safe_mps,
+                bound=chosen.bound,
+            )
         latch._exit_mark = mark
         latch._steer_min = steer_min
         latch._ramp_clock = now_t
@@ -1202,7 +1263,7 @@ def ramp_positive(latch, now_t: float | None, raw: Pedal, lat_g: float, steer: f
             ref = steer_abs
     kind = "go" if signed >= 0.14 else "grip"
     word, reason = _label(signed, kind, raw.real_brake, raw.above, raw.distance_m)
-    chosen = Pedal(signed, word, reason, raw.above, raw.real_brake, raw.distance_m, raw.safe_mps)
+    chosen = Pedal(signed, word, reason, raw.above, raw.real_brake, raw.distance_m, raw.safe_mps, bound=raw.bound)
     return remember(chosen, max(0.0, signed), ref)
 
 

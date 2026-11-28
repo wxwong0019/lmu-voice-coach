@@ -93,13 +93,14 @@ def test_a_recording_is_readable_before_it_is_closed(tmp_path: Path):
 
     recorder = SessionRecorder(tmp_path)
     recorder.open("Spa", "GT3")
-    recorder.write_sample(_sample(0, 100.0, brake=0.4))
+    recorder.write_sample(_sample(0, 100.0, brake=0.4), headline="BRAKE", phase="brake", mark=-0.62)
     assert recorder.path is not None
     assert recorder.path.stat().st_size > 20
     samples, _marks, header = load_recording(recorder.path)
     recorder.close()
     assert header["track"] == "Spa"
     assert len(samples) == 1
+    assert samples[0].shown_mark == -0.62
 
 
 def test_anson_fuji_recording_does_not_flicker():

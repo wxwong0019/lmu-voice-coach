@@ -94,6 +94,7 @@ class SessionRecorder:
         phase: str = "",
         headline: str = "",
         aggression: float | None = None,
+        mark: float | None = None,
     ) -> None:
         if self._gz is None:
             self.open(sample.track, sample.car, aggression=aggression)
@@ -138,6 +139,7 @@ class SessionRecorder:
                 "phase": phase,
                 "head": headline,
                 "agg": self._aggression,
+                **({} if mark is None else {"mark": round(float(mark), 3)}),
             }
         )
         if phase and phase != self._phase:
@@ -246,6 +248,7 @@ def _sample_from_row(row: dict) -> Sample:
         yaw_rate=float(row.get("yaw") or 0.0),
         lat_g=float(row.get("gg") or 0.0),
         abs_active=bool(row.get("abs")),
+        shown_mark=float(row["mark"]) if "mark" in row and row["mark"] is not None else None,
     )
 
 

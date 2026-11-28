@@ -80,6 +80,8 @@ class Sample:
     lat_g: float = 0.0
     abs_active: bool = False
     source: str = ""
+    # Signed mark the card was showing when this sample was written. Empty on older files.
+    shown_mark: float | None = None
 
 
 @dataclass(slots=True)

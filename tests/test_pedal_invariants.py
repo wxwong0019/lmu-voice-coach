@@ -215,13 +215,13 @@ def test_live_yaw_is_a_curve_input_on_a_first_sighting():
     locked = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.05, front_slip=2.0, **common)
     assert locked.word == "BRAKE"
     assert locked.signed < 0
-    # Same bend, but lateral g has already filled the circle. A firm brake
-    # does not fit. Silence would hide the overspeed. The trail stays.
+    # Same bend, but lateral g has already filled the circle. Nothing is left,
+    # so the mark is 0. The stop stays bound and the bar stays up.
     loaded = pedal_target(speed_mps=55.0, yaw_rate=0.32, steer=0.20, lat_g=1.60, front_slip=0.3, **common)
-    assert loaded.word == "LIFT"
-    assert loaded.signed < -0.05
-    assert loaded.signed > -0.42
-    assert loaded.reason != "slide"
+    assert loaded.bound
+    assert loaded.word == ""
+    assert loaded.signed == 0.0
+    assert loaded.reason == "trail"
     # Sweeper: 180 km/h, yaw 0.10. The radius still holds it.
     sweeper = pedal_target(speed_mps=50.0, yaw_rate=0.10, lat_g=1.0, **common)
     assert sweeper.word != "BRAKE"

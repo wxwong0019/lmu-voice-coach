@@ -336,11 +336,15 @@ class Engine:
         if not getattr(self.settings, "record_session", False) or sample is None:
             return
         hud = getattr(self.session, "_last_hud", None)
+        mark = None
+        if hud is not None:
+            mark = float(getattr(hud, "target_throttle", 0.0)) - float(getattr(hud, "target_brake", 0.0))
         self.recorder.write_sample(
             sample,
             getattr(hud, "phase", ""),
             getattr(hud, "headline", ""),
             aggression=getattr(self.settings, "aggression", 0.85),
+            mark=mark,
         )
 
     def mark_issue(self) -> None:

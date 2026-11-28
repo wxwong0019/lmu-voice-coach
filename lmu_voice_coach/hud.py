@@ -128,6 +128,8 @@ class HudState:
     pedal_match: str = "dim"
     show_pedal: bool = False
     reason: str = ""
+    # The trail of the stop now under the car. The bar stays up, including at 0.
+    in_stop: bool = False
 
 
 def _ahead(target: float, car: float, length: float) -> float:
@@ -401,6 +403,7 @@ def hud_state(
         phase = "cruise"
         distance = 0.0
         safe = 0.0
+        in_stop = False
     else:
         raw = pedal_target(
             speed_mps=speed_mps,
@@ -431,8 +434,13 @@ def hud_state(
             shown = raw
             if latch is not None:
                 latch.plan_pedal = shown
+        elif shown.signed > 0.0 and brake >= 0.08 and raw.bound:
+            # This braking is the stop. Keep its trail, including a mark of 0.
+            shown = raw
+            if latch is not None:
+                latch.plan_pedal = shown
         elif shown.signed > 0.0 and brake >= 0.08:
-            # The pedal is down. Do not rename a throttle mark to STEADY.
+            # The pedal is down and this is not the stop. Do not rename it to STEADY.
             shown = Pedal(0.0, "", "", shown.above, False, shown.distance_m, shown.safe_mps)
             if latch is not None:
                 latch.plan_pedal = shown
@@ -456,6 +464,7 @@ def hud_state(
         plan_signed, word, reason = shown.signed, shown.word, shown.reason
         distance = shown.distance_m
         safe = shown.safe_mps
+        in_stop = bool(getattr(shown, "bound", False))
         if points and length_m > 100 and word in ("READY", "BRAKE", "LIFT", "EASE"):
             corner = chosen.name
         phase = _phase_for(word, learning=learning and env is None and not points)
@@ -488,8 +497,9 @@ def hud_state(
         target_throttle=target_throttle,
         show_throttle_bar=False,
         throttle_match="good",
-        show_pedal=bool(word),
+        show_pedal=bool(word) or in_stop,
         reason=reason,
+        in_stop=in_stop,
     )
     if latch is not None and now_t is not None:
         latch.frame_t = now_t
