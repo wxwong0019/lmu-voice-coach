@@ -263,10 +263,46 @@ def _lap_apexes(lap) -> list:
             continue
         if found and 0 <= sample.lap_dist_m - found[-1][0] < 70.0:
             if sample.speed_mps < found[-1][1]:
-                found[-1] = (sample.lap_dist_m, sample.speed_mps)
+                found[-1] = _stop_of(lap, index)
             continue
-        found.append((sample.lap_dist_m, sample.speed_mps))
+        found.append(_stop_of(lap, index))
     return found
+
+
+def _stop_of(lap, index) -> tuple:
+    """Apex, the speed he carried in, and the decel that stop actually used.
+
+    One peak for the whole lap is the hardest stop. A lighter corner then
+    has its brake point too late, and once he is already slowing the point
+    moves away, so the word never comes. The entry is the start of this
+    stop: the fastest point on the way in, then the first time the pedal
+    goes down. A brake blip near the apex is not that start.
+    """
+    sample = lap[index]
+    peak_i = index
+    for cursor in range(index - 1, max(0, index - 400), -1):
+        if lap[cursor].lap_dist_m > sample.lap_dist_m:
+            break
+        if lap[cursor].speed_mps >= lap[peak_i].speed_mps:
+            peak_i = cursor
+        elif lap[peak_i].speed_mps - lap[cursor].speed_mps > 4.0 and index - cursor > 20:
+            break
+    onset = None
+    for cursor in range(peak_i, index):
+        if lap[cursor].brake >= 0.15:
+            onset = cursor
+            break
+    if onset is None or lap[onset].speed_mps < sample.speed_mps + 8.0:
+        # No real brake on the way in, or only a blip once the car is slow.
+        return (sample.lap_dist_m, sample.speed_mps, sample.speed_mps, 0.0)
+    entry = lap[onset]
+    gap = sample.lap_dist_m - entry.lap_dist_m
+    if gap < 12.0:
+        return (sample.lap_dist_m, sample.speed_mps, entry.speed_mps, 0.0)
+    decel = (entry.speed_mps * entry.speed_mps - sample.speed_mps * sample.speed_mps) / (2.0 * gap)
+    if decel < 4.0:
+        return (sample.lap_dist_m, sample.speed_mps, entry.speed_mps, 0.0)
+    return (sample.lap_dist_m, sample.speed_mps, entry.speed_mps, decel)
 
 
 def _slipped(sample) -> bool:
@@ -453,13 +489,33 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             if safe is not None:
                 consider(travelled, _target_speed(curve, ahead_dist, safe))
             travelled += step
-        for apex_dist, apex_speed in curve.apexes:
+        for apex_dist, apex_speed, entry_speed, apex_decel in curve.apexes:
             ahead = (apex_dist - dist) % length
-            if ahead > look:
+            if ahead > look or ahead < 8.0:
                 continue
             safe = curve.v_safe(apex_dist, lat_limit, share)
             target = apex_speed if safe is None else min(apex_speed, safe)
-            consider(max(ahead, step), target)
+            if speed <= target + MIN_GAP_MPS:
+                continue
+            if apex_decel < 4.0:
+                # The onset was not a real stop. Keep the class budget.
+                consider(max(ahead, step), target)
+                continue
+            # The point stays where that stop started. Using the speed he has
+            # already bled off would push it toward the apex as he brakes.
+            used = min(decel, apex_decel)
+            gap = _stopping_distance(entry_speed, target, used)
+            if speed > entry_speed + 1.0 and entry_speed > target + 12.0:
+                gap += _stopping_distance(speed, entry_speed, used)
+            gap += lead
+            if ahead > gap:
+                continue
+            demand = (speed * speed - target * target) / (2.0 * ahead)
+            slack = gap - ahead
+            if best_slack is not None and slack <= best_slack:
+                continue
+            best_slack = slack
+            best = ("pending", demand, ahead, target)
     live = _yaw_speed(speed, yaw_rate, lat_limit, share)
     if live is not None and speed > live + MIN_GAP_MPS:
         ahead = max(18.0, min(40.0, speed * 0.45))
@@ -477,7 +533,7 @@ def _target_speed(curve: SpeedCurve, dist_m: float, curve_speed: float) -> float
     target = curve_speed
     if curve.length_m <= 0:
         return target
-    for apex_dist, apex_speed in curve.apexes:
+    for apex_dist, apex_speed, _entry_speed, _apex_decel in curve.apexes:
         delta = abs((apex_dist - dist_m + curve.length_m * 0.5) % curve.length_m - curve.length_m * 0.5)
         if delta <= curve.bin_m and apex_speed < target:
             target = apex_speed
