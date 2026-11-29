@@ -53,11 +53,11 @@ class _Source:
         return []
 
 
-def _live(samples, curve):
+def _live(samples, curve, aggression=0.99):
     store = Store(Path(tempfile.mkdtemp()))
     engine = Engine(
         store,
-        Settings(aggression=0.99, voice_calls=False, voice_beeps=False, overlay_enabled=True, coaching=True, record_session=False),
+        Settings(aggression=aggression, voice_calls=False, voice_beeps=False, overlay_enabled=True, coaching=True, record_session=False),
         _Silent(),
     )
     engine.source = _Source(samples)
@@ -116,3 +116,34 @@ def test_voice_is_still_off_and_the_hairpin_uses_its_tight_radius():
         nxt, nxt_t, _ = spells[index + 1]
         if nxt_t - start < 0.30 - 1e-4 and not (word == "BRAKE" and nxt == "LIFT"):
             raise AssertionError(f"{word} lasted {nxt_t - start:.3f}s")
+
+
+def test_a_gentle_stop_stays_up_after_the_pedal_goes_down():
+    """Algarve's second stop binds more than 80 m out. Braking must not blank it."""
+    samples, _, header = load_recording(RECORDINGS / "Fuji_v038_f9x2.lmurec")
+    curve = SpeedCurve(length_m=samples[0].track_length_m)
+    from lmu_voice_coach.plan import learn_stops, _finish_lap
+
+    learn_curve(curve, samples, LAT)
+    learn_stops(curve, samples)
+    if len(curve.stop_buf) >= 40:
+        _finish_lap(curve, curve.stop_buf)
+    curve.seen = 10**9
+    frames = _live(samples, curve, float(header.get("aggression") or 0.95))
+    seen_brake = False
+    blank = []
+    for sample, state in zip(samples, frames):
+        if state is None or not (650 <= sample.lap_dist_m <= 730):
+            continue
+        if state.headline == "BRAKE":
+            seen_brake = True
+        if seen_brake and sample.brake >= 0.5 and not state.headline:
+            blank.append(sample.lap_dist_m)
+    assert seen_brake
+    assert not blank, blank[:4]
+    words = [
+        state.headline
+        for sample, state in zip(samples, frames)
+        if state is not None and 640 <= sample.lap_dist_m <= 740 and state.headline in ("BRAKE", "LIFT")
+    ]
+    assert "BRAKE" in words and "LIFT" in words

@@ -702,6 +702,7 @@ def pedal_target(
     rear_loose: bool | None = None,
     accel_g: float | None = None,
     closed_dist: float | None = None,
+    committed_m: float | None = None,
 ) -> Pedal:
     share = max(0.5, min(1.0, aggression))
     lat_limit = max(0.8, lat_limit_g) * 9.81
@@ -732,6 +733,7 @@ def pedal_target(
         yaw_rate=yaw_rate if agree else 0.0,
         brake=brake,
         closed_dist=closed_dist,
+        committed_m=committed_m,
     )
     if _not_a_stop(speed_mps, safe, steer, brake, accel_g, lat_g):
         phase, demand, distance, safe = "none", 0.0, 0.0, 0.0
@@ -1038,7 +1040,7 @@ def _closed_corner(dist: float, length: float, closed) -> bool:
     return delta < SAME_CORNER_M + 8.0
 
 
-def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0, brake=0.0, closed_dist=None):
+def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0, brake=0.0, closed_dist=None, committed_m=None):
     """Where peak decel must begin, and the decel the mark should show now.
 
     The word is not 'the average from here is already half the budget'. That
@@ -1115,10 +1117,18 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             held = _braking_decel(long_max, share, apex_decel)
             gap = _stopping_distance(speed, target, held) + lead
             pedal_down = brake >= BRAKE_IN_USE
-            # Slowing during the stop shortens the distance he still needs.
-            # That must not clear the card while his foot is still down and
-            # the apex is close. The call itself is the gap above, pedal up.
-            if ahead > gap and not (pedal_down and 0.0 <= ahead <= 80.0):
+            # Close to the apex the bar stays up on this frame alone. Further
+            # out, slowing shrinks the gap and used to clear a stop that had
+            # already started. Only a stop the card has already called is kept,
+            # so a touch of the pedal before the point does not invent one.
+            close = pedal_down and 0.0 <= ahead <= 80.0
+            same = (
+                committed_m is not None
+                and length > 100
+                and abs((apex_dist - float(committed_m) + length * 0.5) % length - length * 0.5) < SAME_CORNER_M + 8.0
+            )
+            held_stop = same and pedal_down and ahead >= 0.0
+            if ahead > gap and not close and not held_stop:
                 continue
             # Inside the stop. Being within 4 m/s of the apex speed, or within
             # 3 m of the apex, used to drop the binding while the pedal was
@@ -1131,7 +1141,7 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             else:
                 demand = 0.0
             slack = gap - ahead
-            if pedal_down and slack < 0.0 and 0.0 <= ahead <= 80.0:
+            if (close or held_stop) and slack < 0.0:
                 slack = 0.0
             if best_slack is not None and slack <= best_slack:
                 continue
