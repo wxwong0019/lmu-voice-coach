@@ -434,6 +434,26 @@ def hud_state(
         safe = 0.0
         in_stop = False
     else:
+        accel = None
+        closed = None
+        if latch is not None and now_t is not None:
+            prev_v = getattr(latch, "_speed", None)
+            prev_t = getattr(latch, "_speed_t", None)
+            if prev_v is not None and prev_t is not None and now_t > prev_t + 1e-4:
+                dt = min(0.25, now_t - prev_t)
+                if dt >= 0.02:
+                    accel = (speed_mps - prev_v) / dt / 9.81
+            latch._speed = speed_mps
+            latch._speed_t = now_t
+            closed = getattr(latch, "_closed_dist", None)
+            if closed is not None and length_m > 100:
+                raw_ahead = (float(closed) - lap_dist_m) % length_m
+                signed = raw_ahead if raw_ahead <= length_m * 0.5 else raw_ahead - length_m
+                # Still in this corner: keep it closed. Well past it, or
+                # round to where it is ahead again, and the next pass may brake.
+                if signed < -40.0 or signed > 150.0:
+                    latch._closed_dist = None
+                    closed = None
         raw = pedal_target(
             speed_mps=speed_mps,
             dist_m=lap_dist_m,
@@ -448,11 +468,18 @@ def hud_state(
             decel_g=decel_g,
             yaw_rate=yaw_rate,
             steer=steer,
+            accel_g=accel,
+            closed_dist=closed,
             front_slip=front_slip,
             throttle=throttle,
             slip_rising=slip_rising,
             rear_loose=rear_loose,
         )
+        if latch is not None:
+            latch._ahead = raw.distance_m
+            latch._here = lap_dist_m
+            latch._length = length_m
+            latch._brake_now = brake
         raw = ramp_positive(latch, now_t, raw, lat_g, steer)
         if brake >= 0.08 and raw.word not in ("BRAKE", "LIFT", "EASE"):
             # Not a brake word, and his foot is down. The dwell drops power.
