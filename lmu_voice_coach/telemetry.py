@@ -230,6 +230,7 @@ def parse_lmu_buffer(buf: bytes | memoryview) -> LiveRead:
         yaw_rate=float(vehicle.mLocalRot.y),
         lat_g=float(vehicle.mLocalAccel.x) / 9.81,
         source=LMU_NAME,
+        heading=_heading_of(vehicle),
     )
     if not in_realtime:
         return LiveRead(True, LMU_NAME, detail + ". In the menus.", None, False)
@@ -329,6 +330,7 @@ def parse_rf2_buffers(telemetry: bytes | memoryview, scoring: bytes | memoryview
         abs_active=False,
         pit_bit=bool(int(vehicle.mCurrentSector) & 0x80000000),
         source="rF2 plugin",
+        heading=_heading_of(vehicle),
     )
     if not _plausible(sample):
         return LiveRead(True, "rF2 plugin", "Plugin frame skipped. The numbers look wrong.", None, True)
@@ -404,7 +406,18 @@ def _sample_from_parts(**kwargs) -> Sample:
         abs_active=kwargs["abs_active"],
         source=kwargs["source"],
         vehicle_class=str(kwargs.get("vehicle_class") or ""),
+        heading=kwargs.get("heading"),
     )
+
+
+def _heading_of(vehicle) -> float | None:
+    """mOri row 2 is local +Z, the forward axis. mLocalRot.y is only the yaw rate."""
+    from .racing_line import heading_from_ori
+
+    try:
+        return heading_from_ori(vehicle.mOri)
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 class DistanceSmoother:

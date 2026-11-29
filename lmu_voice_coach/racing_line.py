@@ -1,0 +1,578 @@
+"""Saved corner shapes and the braking-distance color for the look-ahead.
+
+Each turn is the fastest clean pass of that window: from the corner's entry
+(the speed maximum before the minimum) to the next corner's entry. A worse
+pass, an incomplete lap, an off, a stall, or a spin does not replace it.
+Turns from different laps are blended over a short stretch so the drawn line
+does not step.
+
+The color is the deceleration the live speed still needs before the binding
+apex, divided by the braking he has actually shown. It is the same apex and
+the same braking strength the card uses. It is not the saved lap's minimum
+speed, and it is not a generic class table.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+from .plan import STALL_MPS, Bind, _lap_apexes
+
+BLEND_M = 20.0
+STEP_M = 4.0
+LOOK_M = 170.0
+# A lap has to cover the circuit. A short outing is not a shape to keep.
+MIN_LAP_S = 80.0
+MAX_LAP_S = 200.0
+MIN_COVER = 0.85
+# a_req / a_max. Before the stop, red is the brake point itself (about the
+# same place the card says BRAKE) and yellow is only the short approach.
+# Once the stop is on, red stays while a real brake is still required — 0.75
+# of a harder decel turned the Fuji hairpin yellow at 692 m / 144 km/h with
+# the pedal still at 0.82 — and yellow is the trail as that ratio falls.
+# The nose keeps its color until the ratio clears the other edge.
+RED_ON = 0.90
+RED_OFF = 0.84
+YELLOW_ON = 0.78
+YELLOW_OFF = 0.72
+TRAIL_RED_ON = 0.50
+TRAIL_RED_OFF = 0.42
+TRAIL_YELLOW_ON = 0.16
+TRAIL_YELLOW_OFF = 0.09
+
+
+@dataclass
+class LinePoint:
+    dist: float
+    x: float
+    z: float
+    lat: float
+    edge: float
+
+
+@dataclass
+class TurnPass:
+    entry_m: float
+    apex_m: float
+    end_m: float
+    time_s: float
+    lap: int
+    points: tuple[LinePoint, ...]
+
+
+@dataclass
+class LineBook:
+    length_m: float = 0.0
+    turns: list[TurnPass] = field(default_factory=list)
+    buf: list = field(default_factory=list)
+    seen: int = 0
+
+    def same(self, dist_a: float, dist_b: float, span: float = 40.0) -> bool:
+        length = self.length_m
+        if length <= 100:
+            return abs(dist_a - dist_b) < span
+        delta = abs((dist_a - dist_b + length * 0.5) % length - length * 0.5)
+        return delta < span
+
+
+def learn_line(book: LineBook | None, samples) -> LineBook:
+    """Fold newly arrived samples. A finished lap may replace a slower clean pass."""
+    if book is None:
+        book = LineBook()
+    if not samples:
+        return book
+    if book.seen > len(samples):
+        _finish(book, book.buf)
+        book.buf = []
+        book.seen = 0
+    cursor = book.seen
+    while cursor < len(samples):
+        item = samples[cursor]
+        if book.buf and item.lap_dist_m < book.buf[-1].lap_dist_m - 400.0:
+            _finish(book, book.buf)
+            book.buf = []
+        if item.track_length_m > 100 and not item.in_pits:
+            book.buf.append(item)
+            book.length_m = item.track_length_m or book.length_m
+        cursor += 1
+    book.seen = len(samples)
+    return book
+
+
+def finish_open_line(book: LineBook | None) -> None:
+    """Close the lap still in the buffer, the way a session end does."""
+    if book is None or len(book.buf) < 40:
+        return
+    _finish(book, book.buf)
+    book.buf = []
+    book.seen = 0
+
+
+def _finish(book: LineBook, lap) -> None:
+    if len(lap) < 40 or book.length_m <= 100:
+        return
+    duration = lap[-1].t - lap[0].t
+    if not (MIN_LAP_S < duration < MAX_LAP_S):
+        return
+    if _coverage(lap, book.length_m) < MIN_COVER:
+        return
+    turns = _turns_of(lap, book.length_m)
+    for turn in turns:
+        if turn is None:
+            continue
+        _keep(book, turn)
+
+
+def _coverage(lap, length: float) -> float:
+    driven = 0.0
+    for index in range(1, len(lap)):
+        step = lap[index].lap_dist_m - lap[index - 1].lap_dist_m
+        if 0.0 < step < 80.0:
+            driven += step
+    return driven / length
+
+
+def _turns_of(lap, length: float) -> list[TurnPass | None]:
+    apexes = _lap_apexes(lap)
+    if len(apexes) < 1:
+        return []
+    # _lap_apexes returns (dist, speed, entry_speed, decel). Recover the entry
+    # distance from the same walk _stop_of uses, by finding the sample.
+    found = []
+    for row in apexes:
+        index = _index_at(lap, row[0])
+        if index is None:
+            continue
+        entry_dist, entry_t = _entry_of(lap, index)
+        found.append((entry_dist, entry_t, row[0], index, int(lap[index].lap_number)))
+    found.sort(key=lambda item: item[0])
+    turns: list[TurnPass | None] = []
+    for index, item in enumerate(found):
+        entry_m, entry_t, apex_m, _apex_i, lap_no = item
+        nxt = found[(index + 1) % len(found)]
+        end_m = nxt[0]
+        end_t = nxt[1]
+        if index + 1 == len(found):
+            # Around the line: the time runs through the start/finish.
+            end_t = nxt[1] + (lap[-1].t - lap[0].t)
+        window = _between(lap, entry_m, end_m)
+        if len(window) < 4 or _dirty(window):
+            turns.append(None)
+            continue
+        span = (end_m - entry_m) % length
+        if span < 30.0 or span > length * 0.6:
+            turns.append(None)
+            continue
+        time_s = end_t - entry_t
+        if time_s <= 0.4:
+            turns.append(None)
+            continue
+        points = _resample(window, length)
+        if len(points) < 3:
+            turns.append(None)
+            continue
+        turns.append(TurnPass(entry_m, apex_m, end_m, time_s, lap_no, tuple(points)))
+    return turns
+
+
+def _index_at(lap, dist: float) -> int | None:
+    best = None
+    best_gap = 1e9
+    for index, sample in enumerate(lap):
+        gap = abs(sample.lap_dist_m - dist)
+        if gap < best_gap:
+            best_gap = gap
+            best = index
+    if best is None or best_gap > 8.0:
+        return None
+    return best
+
+
+def _entry_of(lap, index: int) -> tuple[float, float]:
+    """Distance and time of the speed maximum before this minimum."""
+    peak_i = index
+    for cursor in range(index - 1, max(0, index - 400), -1):
+        if lap[cursor].lap_dist_m > lap[cursor + 1].lap_dist_m + 200.0:
+            break
+        if lap[cursor].speed_mps >= lap[peak_i].speed_mps:
+            peak_i = cursor
+        elif lap[peak_i].speed_mps - lap[cursor].speed_mps > 4.0 and index - cursor > 20:
+            break
+    return lap[peak_i].lap_dist_m, lap[peak_i].t
+
+
+def _between(lap, start: float, end: float) -> list:
+    if end >= start:
+        return [sample for sample in lap if start - 1.0 <= sample.lap_dist_m <= end + 1.0]
+    late = [sample for sample in lap if sample.lap_dist_m >= start - 1.0]
+    early = [sample for sample in lap if sample.lap_dist_m <= end + 1.0]
+    return late + early
+
+
+def _dirty(window) -> bool:
+    """Off the edge, a stall, a spin, pits, or an invalid lap. Not a saved shape."""
+    for sample in window:
+        if sample.in_pits or getattr(sample, "lap_invalid", False):
+            return True
+        if _past_edge(sample):
+            return True
+        if 1.0 < sample.speed_mps < STALL_MPS:
+            return True
+        if abs(getattr(sample, "rear_slip", 0.0) or 0.0) > 6.0:
+            return True
+    return False
+
+
+def _past_edge(sample) -> bool:
+    edge = abs(float(getattr(sample, "track_edge_m", 0.0) or 0.0))
+    if edge < 0.5:
+        return False
+    return abs(float(getattr(sample, "lateral_m", 0.0) or 0.0)) > edge + 1.5
+
+
+def _resample(window, length: float) -> list[LinePoint]:
+    ordered = list(window)
+    points: list[LinePoint] = []
+    last = None
+    for sample in ordered:
+        if last is not None:
+            step = (sample.lap_dist_m - last) % (length if length > 100 else 1e9)
+            if step < STEP_M:
+                continue
+        points.append(LinePoint(
+            float(sample.lap_dist_m),
+            float(sample.x),
+            float(sample.z),
+            float(sample.lateral_m),
+            float(sample.track_edge_m),
+        ))
+        last = sample.lap_dist_m
+    return points
+
+
+def _keep(book: LineBook, turn: TurnPass) -> None:
+    for index, old in enumerate(book.turns):
+        if book.same(old.apex_m, turn.apex_m, 50.0):
+            # A slower or equal pass does not replace the one we have.
+            if turn.time_s < old.time_s - 0.02:
+                book.turns[index] = turn
+            return
+    book.turns.append(turn)
+    book.turns.sort(key=lambda item: item.entry_m)
+
+
+def line_to_json(book: LineBook) -> dict:
+    turns = []
+    for turn in book.turns:
+        turns.append({
+            "entry": round(turn.entry_m, 1),
+            "apex": round(turn.apex_m, 1),
+            "end": round(turn.end_m, 1),
+            "time": round(turn.time_s, 3),
+            "lap": int(turn.lap),
+            "points": [
+                [round(point.dist, 1), round(point.x, 2), round(point.z, 2), round(point.lat, 2), round(point.edge, 2)]
+                for point in turn.points
+            ],
+        })
+    return {"version": 1, "length_m": round(float(book.length_m), 1), "turns": turns}
+
+
+def line_from_json(raw: dict) -> LineBook | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        length = float(raw.get("length_m") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if length <= 100:
+        return None
+    book = LineBook(length_m=length)
+    for row in raw.get("turns") or []:
+        if not isinstance(row, dict):
+            continue
+        points = []
+        for item in row.get("points") or []:
+            if not isinstance(item, (list, tuple)) or len(item) < 5:
+                continue
+            try:
+                points.append(LinePoint(float(item[0]), float(item[1]), float(item[2]), float(item[3]), float(item[4])))
+            except (TypeError, ValueError):
+                continue
+        if len(points) < 3:
+            continue
+        try:
+            book.turns.append(TurnPass(
+                float(row["entry"]), float(row["apex"]), float(row["end"]),
+                float(row["time"]), int(row.get("lap") or 0), tuple(points),
+            ))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return book or None
+
+
+def stitched_points(book: LineBook) -> list[LinePoint]:
+    """Turns in lap order, with a short blend where two passes meet."""
+    if not book.turns:
+        return []
+    ordered = sorted(book.turns, key=lambda turn: turn.entry_m)
+    out: list[LinePoint] = []
+    for index, turn in enumerate(ordered):
+        points = list(turn.points)
+        nxt = ordered[(index + 1) % len(ordered)] if len(ordered) > 1 else None
+        if nxt is not None and nxt is not turn and not book.same(turn.end_m, nxt.entry_m, 8.0):
+            points = _blend_tail(points, list(nxt.points))
+        if out and points and _near(out[-1], points[0]):
+            points = points[1:]
+        out.extend(points)
+    return out
+
+
+def _near(a: LinePoint, b: LinePoint) -> bool:
+    return math.hypot(a.x - b.x, a.z - b.z) < 2.0
+
+
+def _blend_tail(left: list[LinePoint], right: list[LinePoint]) -> list[LinePoint]:
+    """Fade the last BLEND_M of this pass toward the next pass's opening."""
+    if len(left) < 4 or len(right) < 2:
+        return left
+    tail = left[-1].dist
+    blended = []
+    for point in left:
+        gap = (tail - point.dist) % 10000.0
+        if gap > BLEND_M:
+            blended.append(point)
+            continue
+        share = 1.0 - gap / BLEND_M
+        other = min(right, key=lambda item: abs(item.dist - point.dist) if abs(item.dist - point.dist) < 500 else 1e9)
+        blended.append(LinePoint(
+            point.dist,
+            point.x * (1.0 - share) + other.x * share,
+            point.z * (1.0 - share) + other.z * share,
+            point.lat * (1.0 - share) + other.lat * share,
+            point.edge * (1.0 - share) + other.edge * share,
+        ))
+    return blended
+
+
+def travel_heading(x0: float, z0: float, x1: float, z1: float) -> tuple[float, float] | None:
+    """Unit direction of travel in the ground plane. Recorded yaw is a rate, not this."""
+    dx = x1 - x0
+    dz = z1 - z0
+    mag = math.hypot(dx, dz)
+    if mag < 0.3:
+        return None
+    return dx / mag, dz / mag
+
+
+def heading_from_ori(ori) -> float | None:
+    """Heading from LMU ``mOri``.
+
+    The three rows are the car's local axes in world coordinates. Local +Z is
+    forward. Recorded ``yaw`` is ``mLocalRot.y``, a rate of about ±0.8 rad/s,
+    and is not a heading. Callers that have moved use :func:`travel_heading`,
+    which is the direction of the polyline itself.
+    """
+    try:
+        forward = ori[2]
+        fx = float(forward.x)
+        fz = float(forward.z)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+    if fx * fx + fz * fz < 1e-8:
+        return None
+    return math.atan2(fx, fz)
+
+
+def car_axes(heading: tuple[float, float]) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Forward and left unit vectors. Y is up, so left is (-fz, fx)."""
+    fx, fz = heading
+    return (fx, fz), (-fz, fx)
+
+
+def project_point(x: float, z: float, origin: tuple[float, float], heading: tuple[float, float]) -> tuple[float, float]:
+    """Metres forward and metres left of the car."""
+    dx = x - origin[0]
+    dz = z - origin[1]
+    (fx, fz), (lx, lz) = car_axes(heading)
+    return dx * fx + dz * fz, dx * lx + dz * lz
+
+
+@dataclass(frozen=True)
+class DrawPoint:
+    forward: float
+    lateral: float
+    color: str
+    half_width: float
+    # Lateral of the lane centre, in the same frame as ``lateral``.
+    centre: float
+
+
+def _edges(in_stop: bool) -> tuple[float, float, float, float]:
+    if in_stop:
+        return TRAIL_RED_ON, TRAIL_RED_OFF, TRAIL_YELLOW_ON, TRAIL_YELLOW_OFF
+    return RED_ON, RED_OFF, YELLOW_ON, YELLOW_OFF
+
+
+def nose_color(ratio: float, previous: str, *, in_stop: bool = False) -> str:
+    """Red, yellow, or green, held until the ratio clears the other edge."""
+    red_on, red_off, yellow_on, yellow_off = _edges(in_stop)
+    if previous == "red":
+        if ratio >= red_off:
+            return "red"
+        if ratio >= yellow_off:
+            return "yellow"
+        return "green"
+    if previous == "yellow":
+        if ratio >= red_on:
+            return "red"
+        if ratio >= yellow_off:
+            return "yellow"
+        return "green"
+    if ratio >= red_on:
+        return "red"
+    if ratio >= yellow_on:
+        return "yellow"
+    return "green"
+
+
+def section_color(ratio: float, *, in_stop: bool = False) -> str:
+    """Color of a point on the path. No memory: distance decides it."""
+    red_on, _red_off, yellow_on, _yellow_off = _edges(in_stop)
+    if ratio >= red_on:
+        return "red"
+    if ratio >= yellow_on:
+        return "yellow"
+    return "green"
+
+
+def required_ratio(speed: float, target: float, remaining: float, decel: float) -> float:
+    """a_req / a_max. Zero when the speed is already off or the apex is here."""
+    if decel < 0.5 or remaining < 2.0 or speed <= target + 0.4:
+        return 0.0
+    a_req = (speed * speed - target * target) / (2.0 * remaining)
+    if a_req <= 0.0:
+        return 0.0
+    return a_req / decel
+
+
+def lookahead_points(
+    book: LineBook | None,
+    *,
+    x: float,
+    z: float,
+    heading: tuple[float, float] | None,
+    speed: float,
+    bind: Bind | None,
+    previous: str = "",
+) -> tuple[list[DrawPoint], str]:
+    """Path ahead of the car, colored by the live braking distance.
+
+    The apex is ``bind``. Past that apex the points are green: the exit is
+    not colored for a distance that has just hit zero. The nose color is the
+    first point, with hysteresis.
+    """
+    if book is None or heading is None or bind is None or bind.target_mps <= 1.0 or bind.decel < 0.5:
+        return [], previous if previous in ("red", "yellow", "green") else "green"
+    origin = (x, z)
+    in_stop = bind.phase == "brake"
+    drawn: list[DrawPoint] = []
+    for point in stitched_points(book):
+        forward, lateral = project_point(point.x, point.z, origin, heading)
+        if forward < -4.0 or forward > LOOK_M:
+            continue
+        # Lane centre is the driven point shifted by the path-lateral back
+        # toward the centre line. Half width is the nearest edge. The far
+        # curb is not in the telemetry, so the other side is the same
+        # distance and is only an approximate lane, not a curb.
+        half = abs(point.edge) if abs(point.edge) > 0.5 else 0.0
+        centre = -point.lat
+        remaining = bind.distance_m - forward
+        if remaining < 2.0:
+            # At the apex the target has to become the next corner. Until
+            # this frame's bind switches, the exit stays green.
+            ratio = 0.0
+        else:
+            ratio = required_ratio(speed, bind.target_mps, remaining, bind.decel)
+        drawn.append(DrawPoint(forward, lateral, section_color(ratio, in_stop=in_stop), half, centre))
+    drawn.sort(key=lambda item: item.forward)
+    if not drawn:
+        return [], previous if previous in ("red", "yellow", "green") else "green"
+    nose_ratio = required_ratio(speed, bind.target_mps, max(bind.distance_m, 0.0), bind.decel)
+    # The nose is the car, not the first stored point a few metres ahead.
+    color = nose_color(nose_ratio, previous if previous in ("red", "yellow", "green") else "", in_stop=in_stop)
+    return drawn, color
+
+
+@dataclass(frozen=True)
+class LineView:
+    """What the look-ahead window draws. No words."""
+
+    points: tuple = ()
+    nose: str = "green"
+    off: bool = False
+
+
+def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_g: float, decel_g: float, previous_color: str, closed_dist=None, committed_m=None, accel_g=None) -> tuple[LineView, str]:
+    """One frame. The corner is the card's corner."""
+    from .plan import _not_a_stop, look_bind
+
+    heading = None
+    if previous is not None:
+        heading = travel_heading(previous.x, previous.z, sample.x, sample.z)
+    if heading is None and getattr(sample, "heading", None) is not None:
+        angle = float(sample.heading)
+        heading = (math.sin(angle), math.cos(angle))
+    bind = look_bind(
+        speed_mps=sample.speed_mps,
+        dist_m=sample.lap_dist_m,
+        length_m=sample.track_length_m,
+        curve=curve,
+        brake=sample.brake,
+        aggression=aggression,
+        lat_limit_g=lat_limit_g,
+        decel_g=decel_g,
+        yaw_rate=sample.yaw_rate,
+        steer=sample.steering,
+        lat_g=sample.lat_g,
+        slip=sample.rear_slip,
+        closed_dist=closed_dist,
+        committed_m=committed_m,
+    )
+    if bind.target_mps > 1.0 and _not_a_stop(
+        sample.speed_mps, bind.target_mps, sample.steering, sample.brake, accel_g, sample.lat_g,
+    ):
+        # The card has already decided this bend is holdable. The line follows.
+        bind = Bind("none", 0.0, 0.0, 0.0)
+    points, nose = lookahead_points(
+        book,
+        x=sample.x,
+        z=sample.z,
+        heading=heading,
+        speed=sample.speed_mps,
+        bind=bind if bind.target_mps > 1.0 else None,
+        previous=previous_color,
+    )
+    off = chevron_off(sample.lateral_m, sample.track_edge_m)
+    return LineView(tuple(points), nose, off), nose
+
+
+def chevron_off(lat: float, edge: float) -> bool:
+    """True when the live car is outside the approximate lane."""
+    width = abs(edge)
+    if width < 0.5:
+        return False
+    return abs(lat) > width
+
+
+def screen_point(forward: float, lateral: float, width: int, height: int) -> tuple[float, float]:
+    """Perspective. The car sits at the bottom; the horizon takes the distance."""
+    horizon = height * 0.36
+    bottom = height * 0.88
+    depth = max(forward, 0.5)
+    pinch = 78.0 / (depth + 10.0)
+    sx = width * 0.5 + lateral * pinch * 7.2
+    near = 10.0 / (depth + 10.0)
+    sy = horizon + (bottom - horizon) * near
+    return sx, sy

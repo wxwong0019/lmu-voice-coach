@@ -43,6 +43,7 @@ class Snapshot:
     replay: bool = False
     summary_path: str = ""
     overlay: OverlayInputs = field(default_factory=OverlayInputs)
+    line: object = None
     diagnostics: str = "Connecting to Le Mans Ultimate. The live loop retries every 2 seconds."
     voice_line: str = "Voice: starting"
 
@@ -104,6 +105,9 @@ class Engine:
         # The poll thread has left the mapping before it is unmapped.
         self.source.close()
         self.recorder.close()
+        from .racing_line import finish_open_line
+
+        finish_open_line(getattr(self.session, "_racing_line", None))
         self._flush_summary()
         self.speaker.stop()
 
@@ -298,6 +302,9 @@ class Engine:
         saved_curve = self.store.get_curve(track, car)
         if saved_curve is not None:
             self.session._speed_curve = saved_curve
+        saved_line = self.store.get_line(track, car)
+        if saved_line is not None:
+            self.session._racing_line = saved_line
         from .hud import cues_from_rows
 
         learned = cues_from_rows(self.store.get_cues(track, car))
@@ -416,6 +423,9 @@ class Engine:
         self._curve_saved = now
         self.store.save_curve(sample.track, sample.car, getattr(self.session, "_speed_curve", None))
         self.session._curve_dirty = False
+        if getattr(self.session, "_line_dirty", False):
+            self.store.save_line(sample.track, sample.car, getattr(self.session, "_racing_line", None))
+            self.session._line_dirty = False
 
     def _store_cues(self, sample) -> None:
         if not getattr(self.session, "_cues_dirty", False):
@@ -515,6 +525,7 @@ class Engine:
                 # Skipped while the overlay is off, so the 20 Hz loop stays as it was.
                 if self.settings.overlay_enabled:
                     snap.overlay = gather_overlay(self.session, sample, self.settings, self._reference_cumtime())
+                    snap.line = self._line_view(sample)
 
     def _paint_idle(self) -> None:
         with self._lock:
@@ -548,6 +559,7 @@ class Engine:
                 replay=snap.replay,
                 summary_path=snap.summary_path,
                 overlay=snap.overlay,
+                line=snap.line,
                 diagnostics=snap.diagnostics,
                 voice_line=snap.voice_line,
             )
@@ -570,6 +582,44 @@ class Engine:
         """The overlay polls this on its own timer. It does not copy the map."""
         with self._lock:
             return self.snapshot.overlay
+
+    def copy_line(self):
+        """The look-ahead window polls this on its own timer."""
+        with self._lock:
+            return self.snapshot.line
+
+    def _line_view(self, sample):
+        from .hud import CLASS_G, class_from_telemetry
+        from .racing_line import LineView, build_line_view
+
+        budget = class_from_telemetry(getattr(sample, "vehicle_class", ""), sample.car)[1]
+        decel_g, lat_g = CLASS_G[budget]
+        latch = getattr(self.session, "_cue_latch", None)
+        previous = getattr(self, "_line_nose", "")
+        accel = None
+        if latch is not None:
+            prev_v = getattr(latch, "_speed", None)
+            prev_t = getattr(latch, "_speed_t", None)
+            if prev_v is not None and prev_t is not None and sample.t > prev_t + 1e-4:
+                dt = min(0.25, sample.t - prev_t)
+                if dt >= 0.02:
+                    accel = (sample.speed_mps - prev_v) / dt / 9.81
+        view, nose = build_line_view(
+            sample,
+            getattr(self, "_line_prev", None),
+            getattr(self.session, "_racing_line", None),
+            getattr(self.session, "_speed_curve", None),
+            float(getattr(self.settings, "aggression", 0.85)),
+            lat_g,
+            decel_g,
+            previous,
+            closed_dist=getattr(latch, "_closed_dist", None) if latch is not None else None,
+            committed_m=getattr(latch, "_committed_m", None) if latch is not None else None,
+            accel_g=accel,
+        )
+        self._line_nose = nose
+        self._line_prev = sample
+        return view if isinstance(view, LineView) else LineView()
 
     def _reference_cumtime(self) -> list[float] | None:
         ref = self.session.reference
@@ -608,6 +658,10 @@ class Engine:
             self.store.save_curve(self.session.track, self.session.car, curve)
             self.session._curve_dirty = False
             self._curve_saved = time.monotonic()
+        line = getattr(self.session, "_racing_line", None)
+        if line is not None and self.session.track and self.session.car:
+            self.store.save_line(self.session.track, self.session.car, line)
+            self.session._line_dirty = False
         maps = {}
         if self.session.map_ref and self.session.map_cur:
             filename = (self.session.map_title or "corner").replace(" ", "_").lower() + ".svg"

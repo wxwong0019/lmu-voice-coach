@@ -911,6 +911,10 @@ def refresh_cues(session, sample) -> list[CuePoint]:
         )
         session._speed_curve = learn_stops(session._speed_curve, samples)
         session._curve_dirty = True
+        from .racing_line import learn_line
+
+        session._racing_line = learn_line(getattr(session, "_racing_line", None), samples)
+        session._line_dirty = True
         if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
             session._hud_count = count
             session._hud_scanned = True
