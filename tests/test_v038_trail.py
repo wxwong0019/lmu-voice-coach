@@ -90,12 +90,14 @@ def test_the_trail_falls_with_the_wheel_and_does_not_blank():
     marks = []
     words = []
     for steer in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.55):
-        call = _call(speed_mps=36.0, dist_m=700.0, steer=steer, lat_g=0.3, brake=0.5)
+        # Near the apex speed the wheel may finish the release. Well above it
+        # the mark is the speed still left, so a fast car is not lifted by lock.
+        call = _call(speed_mps=24.0, dist_m=700.0, steer=steer, lat_g=0.3, brake=0.5)
         assert call.bound, steer
         marks.append(-call.signed)
         words.append(call.word)
         state = hud_state(
-            speed_mps=36.0, lap_dist_m=700.0, length_m=4536.0, brake=0.5,
+            speed_mps=24.0, lap_dist_m=700.0, length_m=4536.0, brake=0.5,
             points=[], steer=steer, lat_g=0.3, now_t=steer + 1.0,
             aggression=0.95, lat_limit_g=1.55, decel_g=1.65, curve=_stop_curve(),
         )
