@@ -922,11 +922,11 @@ def pedal_target(
             # The wheel can only take the mark lower.
             signed = max(signed, _release_mark(speed_mps, safe))
             kind = "trail" if signed > -0.05 else "brake"
-        elif phase == "ready" and brake >= BRAKE_IN_USE:
-            # The point is still ahead. LIFT keeps the card up without
-            # calling BRAKE at the early pedal. The BRAKE word is the gap.
-            signed, kind, bound = -0.18, "trail", False
-        elif phase == "ready" and long_left >= 0.08 * long_max:
+        elif phase == "ready" and brake < BRAKE_IN_USE and long_left >= 0.08 * long_max:
+            # Foot still up, point still ahead. READY is that preview.
+            # A pedal that is already down does not come through here: the
+            # mark above is the speed still left, so the word is BRAKE while
+            # that speed is real and LIFT only as it arrives.
             signed, kind = -0.32, "ready"
         elif signed > -0.05:
             # Apex lock, or the circle is full. The mark is 0 and the bar stays.
@@ -1436,9 +1436,13 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
     if due:
         return Bind("brake", demand, travelled, target, used_decel, apex_m)
     if early is not None:
-        # Known corner, pedal already down, point still ahead. The card
-        # stays up. The BRAKE word waits for the bite's gap.
+        # Known corner, point still ahead of the bite's gap. With the pedal
+        # up this is only the preview. With the pedal down and speed still
+        # above the apex, it is the stop: the mark is the speed still left,
+        # not a light brake parked for the whole application.
         ahead, target, held, apex, demand = early
+        if brake >= BRAKE_IN_USE and speed > target + MIN_GAP_MPS:
+            return Bind("brake", demand, ahead, target, held, apex)
         return Bind("ready", demand, ahead, target, held, apex)
     # The lap that is still learning the corner has no apex row yet.
     # A pedal already down for a real stop stays on the card. A wide chord
@@ -1511,23 +1515,17 @@ def _learning_stop(speed, dist, length, curve, lat_limit, share, long_max, brake
         travelled, target, demand = tight
         apex = (dist + travelled) % length
         return Bind("brake", demand, travelled, target, decel, apex)
-    # A moderate stop with no measured apex is not called from 100 m out.
-    # The hairpin is entered well above this. 150 km/h (the 3683 stop) is
-    # under it, so that call waits for the bite instead of firing at 115 m.
-    # Once a fast stop is committed, it stays up as the speed falls.
-    # A commitment that is already under the car is the stop he just
-    # finished. It must not start a new one on the exit.
-    if speed < 45.0:
-        still_ahead = False
-        if committed_m is not None and length > 100:
-            raw = (float(committed_m) - dist) % length
-            signed = raw if raw <= length * 0.5 else raw - length
-            still_ahead = 8.0 <= signed <= 220.0
-        if not still_ahead:
-            # Corner not learned, and not a hairpin entry. LIFT keeps the
-            # card up. BRAKE waits until this stop's bite says the point
-            # is here, which a later lap can know.
-            return Bind("ready", decel, 80.0, 0.0, decel, (dist + 80.0) % length)
+    # The stop he already committed has arrived under the car. Opening a
+    # new one here held BRAKE on the exit. The pedal coming off ends it.
+    if committed_m is not None and length > 100:
+        raw = (float(committed_m) - dist) % length
+        signed = raw if raw <= length * 0.5 else raw - length
+        if not (8.0 <= signed <= 220.0):
+            # The guess has arrived. A light pedal is the release, so the
+            # card can leave the stop. A pedal that is still down stays,
+            # and the mark — not a fixed light brake — decides BRAKE or LIFT.
+            if brake < 0.45:
+                return None
     ahead = None
     if committed_m is not None:
         raw = (float(committed_m) - dist) % length

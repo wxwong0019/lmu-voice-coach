@@ -410,6 +410,26 @@ class DrawPoint:
     centre: float
 
 
+def nose_from_mark(signed: float, word: str, previous: str) -> str:
+    """Color at the car, from the same mark the bar is showing.
+
+    BRAKE is red. LIFT is yellow. A throttle word is green, even when the
+    path ahead is already red. The mark slides through the line, so the
+    color is not swapped by the word appearing.
+    """
+    mark = -signed if signed < 0.0 else 0.0
+    if word == "BRAKE" or mark >= 0.42:
+        return "red"
+    # The bar holds BRAKE while the mark walks across the line. Stay red
+    # until the walk is clearly into LIFT, so the nose does not go yellow
+    # on the same stop.
+    if previous == "red" and mark >= 0.32:
+        return "red"
+    if word == "LIFT" or mark >= 0.05:
+        return "yellow"
+    return "green"
+
+
 def nose_color(ratio: float, previous: str, *, in_stop: bool = False) -> str:
     """Red, yellow, or green, held until the ratio clears the other edge.
 
@@ -530,7 +550,7 @@ class LineView:
 
 def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_g: float, decel_g: float, previous_color: str, closed_dist=None, committed_m=None, accel_g=None) -> tuple[LineView, str]:
     """One frame. The corner is the card's corner."""
-    from .plan import _not_a_stop, look_bind
+    from .plan import _not_a_stop, look_bind, pedal_target
 
     heading = None
     if previous is not None:
@@ -560,10 +580,10 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
     ):
         # The card has already decided this bend is holdable. The line follows.
         bind = Bind("none", 0.0, 0.0, 0.0)
-    # A learning stop has no apex speed yet. The nose still follows the bar:
-    # red while that stop is the BRAKE call. Dropping it left the line green.
+    # A learning stop has no apex speed yet. The sections still follow the
+    # stop. The color at the car is the bar's mark, applied below.
     use = bind if bind.target_mps > 1.0 or bind.phase == "brake" else None
-    points, nose = lookahead_points(
+    points, _ratio_nose = lookahead_points(
         book,
         x=sample.x,
         z=sample.z,
@@ -572,8 +592,36 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
         bind=use,
         previous=previous_color,
     )
+    pedal = pedal_target(
+        speed_mps=sample.speed_mps,
+        dist_m=sample.lap_dist_m,
+        length_m=sample.track_length_m,
+        curve=curve,
+        brake=sample.brake,
+        lat_g=sample.lat_g,
+        slip=sample.rear_slip,
+        off_track=chevron_off(sample.lateral_m, sample.track_edge_m),
+        aggression=aggression,
+        lat_limit_g=lat_limit_g,
+        decel_g=decel_g,
+        yaw_rate=sample.yaw_rate,
+        steer=sample.steering,
+        front_slip=getattr(sample, "front_slip", 0.0),
+        throttle=sample.throttle,
+        accel_g=accel_g,
+        closed_dist=closed_dist,
+        committed_m=committed_m,
+    )
+    nose = nose_from_mark(pedal.signed, pedal.word, previous_color)
+    # The bumper is the car. Further along, the ratio keeps its own edge,
+    # so red can sit ahead while the nose is still the bar's color.
+    bumped = []
+    for point in points:
+        if point.forward < 6.0:
+            point = DrawPoint(point.forward, point.lateral, nose, point.half_width, point.centre)
+        bumped.append(point)
     off = chevron_off(sample.lateral_m, sample.track_edge_m)
-    return LineView(tuple(points), nose, off), nose
+    return LineView(tuple(bumped), nose, off), nose
 
 
 def chevron_off(lat: float, edge: float) -> bool:

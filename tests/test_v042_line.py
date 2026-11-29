@@ -196,21 +196,51 @@ def test_v041_hairpin_brake_and_the_line():
     # Nose color from the same frame the window draws. Lap 4 is still learning,
     # so the path is red for the stop and green once it is over. Lap 5 has the
     # radius: red while the bar is still on a high BRAKE, green at the apex.
-    def nose_at(lap, dist):
-        for sample, hud, line in zone(lap, dist - 1, dist + 1):
+    def nose_at(lap, dist, span=1.0):
+        for sample, hud, line in zone(lap, dist - span, dist + span):
             if line is None:
                 continue
-            return line.nose, hud.headline, round(sample.speed_mps * 3.6)
+            return line.nose, hud.headline, round(sample.speed_mps * 3.6), hud.target_brake
         raise AssertionError(dist)
 
     assert nose_at(4, 692)[0] == "red"
     assert nose_at(4, 731)[0] == "red"
     assert nose_at(4, 731)[1] == "BRAKE"
     assert nose_at(4, 760)[0] == "green"
-    assert nose_at(5, 559)[0] == "red"
-    assert nose_at(5, 731)[0] == "red"
-    assert nose_at(5, 731)[1] == "BRAKE"
+    # The nose matches the bar. FULL is not red; the red edge is still ahead.
+    before = nose_at(5, 535)
+    assert before[1] in ("FULL", "MORE", "GENTLE", "")
+    assert before[0] != "red", before
+    assert nose_at(5, 559)[0] != "red"
+    called = next(
+        (line.nose, hud.headline, round(sample.speed_mps * 3.6), round(sample.lap_dist_m))
+        for sample, hud, line in zone(5, 560, 600)
+        if line is not None and hud.headline == "BRAKE"
+    )
+    assert called[0] == "red" and called[2] > 200, called
+    high = nose_at(5, 731)
+    assert high[1] == "BRAKE" and high[3] >= 0.5 and high[0] == "red", high
+    # Once the mark has fallen into LIFT, the nose is not still red.
+    release = [
+        (line.nose, hud.headline, hud.target_brake)
+        for sample, hud, line in zone(5, 746, 756)
+        if line is not None and hud.headline == "LIFT"
+    ]
+    assert release and all(nose != "red" for nose, _word, _mark in release), release[:4]
     assert nose_at(5, 760)[0] == "green"
+    # The unknown apex stays off the card. 0 km/h is not a target.
+    for _sample, hud, _line in zone(4, 579, 700):
+        if hud.headline == "BRAKE":
+            assert hud.target_mps == 0.0
+            assert hud.hint not in ("0", "0 km/h", "0 mph")
+            break
+    # A pedal down at 141 km/h is BRAKE, not a mark parked at 0.18.
+    buried = [
+        hud
+        for sample, hud, _line in zone(4, 3061, 3090)
+        if sample.brake >= 0.5 and hud.headline == "LIFT" and abs(hud.target_brake - 0.18) < 0.02
+    ]
+    assert not buried
     # One scale. Red is the bite. It does not fall to yellow while the ratio
     # is still a high BRAKE, and it does not jump when the word appears.
     assert nose_color(0.86, "red", in_stop=False) == "red"
