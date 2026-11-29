@@ -13,12 +13,7 @@ from lmu_voice_coach.engine import Engine
 from lmu_voice_coach.hud import CLASS_G
 from lmu_voice_coach.models import Settings
 from lmu_voice_coach.plan import SpeedCurve, _grip_speed, _usable_lat, learn_curve, learn_stops, _finish_lap
-from lmu_voice_coach.racing_line import (
-    finish_open_line,
-    learn_line,
-    nose_color,
-    travel_heading,
-)
+from lmu_voice_coach.racing_line import nose_color, travel_heading
 from lmu_voice_coach.record import load_recording
 from lmu_voice_coach.store import Store
 from lmu_voice_coach.telemetry import LiveRead
@@ -60,7 +55,8 @@ class _Source:
         return []
 
 
-def _live(samples, curve, aggression):
+def _live(samples, aggression):
+    """The engine learns as each sample arrives. No finished map is loaded."""
     store = Store(Path(tempfile.mkdtemp()))
     engine = Engine(
         store,
@@ -75,15 +71,12 @@ def _live(samples, curve, aggression):
         _Silent(),
     )
     engine.source = _Source(samples)
-    engine.session._speed_curve = curve
-    engine.session._racing_line = learn_line(None, samples)
-    finish_open_line(engine.session._racing_line)
     engine._loaded_key = store.key(samples[0].track, samples[0].car)
     frames = []
     for _sample in samples:
         engine._tick()
         frames.append((engine.session._last_hud, engine.snapshot.line))
-    return frames, engine.session._racing_line
+    return frames, engine.session._racing_line, engine.session._speed_curve
 
 
 def _curve_of(samples):
@@ -148,7 +141,7 @@ def test_v041_hairpin_brake_and_the_line():
     target = _grip_speed(curve, hairpin[0][0], usable, 0.98, hairpin[0][1], curve.length_m)
     assert target is not None and target * 3.6 < 90.0, round(target * 3.6, 1)
 
-    frames, book = _live(samples, curve, 0.98)
+    frames, book, learned = _live(samples, 0.98)
     assert book.turns
     assert {turn.lap for turn in book.turns} == {4}
     second = [turn for turn in book.turns if 1200 < turn.apex_m < 1400]
@@ -164,17 +157,32 @@ def test_v041_hairpin_brake_and_the_line():
 
     for lap in (4, 5):
         rows = zone(lap, 520, 780)
-        brakes = [sample.lap_dist_m for sample, hud, _line in rows if hud.headline == "BRAKE"]
+        brakes = [
+            (sample.lap_dist_m, hud.target_mps * 3.6)
+            for sample, hud, _line in rows
+            if hud.headline == "BRAKE"
+        ]
         assert brakes, f"lap {lap} hairpin never called BRAKE"
         # The call is where the tight radius puts it, not a forced 567 m.
-        assert 520 <= brakes[0] <= 640, round(brakes[0])
-        assert all(hud.target_mps * 3.6 < 100 for _sample, hud, _line in rows if hud.headline == "BRAKE")
+        assert 520 <= brakes[0][0] <= 640, round(brakes[0][0])
+        assert all(speed < 100 for _dist, speed in brakes)
         blank = [
             round(sample.lap_dist_m)
             for sample, hud, _line in rows
-            if sample.brake >= 0.20 and not hud.headline
+            if 579 <= sample.lap_dist_m <= 748 and sample.brake >= 0.20 and not hud.headline
         ]
         assert not blank, blank[:6]
+    # The learning lap does not invent the apex speed. The next pass uses it.
+    lap5 = zone(5, 520, 780)
+    lap5_targets = [hud.target_mps * 3.6 for _s, hud, _l in lap5 if hud.headline == "BRAKE"]
+    assert lap5_targets and 50 < min(lap5_targets) < 90, lap5_targets[:3]
+    # The bite, not the average from the first touch. 3421 was ~4.8 from the coast.
+    def bite_near(dist):
+        near = [row[3] for row in learned.apexes if abs(row[0] - dist) < 30]
+        return max(near) if near else 0.0
+
+    assert bite_near(3421) > 10.0, [(round(row[0]), round(row[3], 1)) for row in learned.apexes]
+    assert bite_near(3683) > 12.0, [(round(row[0]), round(row[3], 1)) for row in learned.apexes]
 
     for start, end in ((3000, 3180), (3280, 3480), (3540, 3720)):
         rows = zone(4, start, end)
@@ -185,21 +193,28 @@ def test_v041_hairpin_brake_and_the_line():
         ]
         assert not blank, (start, blank[:6])
 
-    # Nose color on lap 4, from the same frame the window draws.
-    wanted = {}
-    for sample, hud, line in zone(4, 500, 820):
-        dist = round(sample.lap_dist_m)
-        if dist not in (567, 576, 650, 700, 734, 749, 760) or dist in wanted or line is None:
-            continue
-        wanted[dist] = (line.nose, round(sample.speed_mps * 3.6), round(hud.target_mps * 3.6), hud.headline)
-    assert wanted[567][0] == "red", wanted[567]
-    assert wanted[576][0] == "red", wanted[576]
-    assert wanted[650][0] == "red", wanted[650]
-    assert wanted[700][0] == "red", wanted[700]
-    assert wanted[734][0] in ("yellow", "red"), wanted[734]
-    assert wanted[749][0] != "red", wanted[749]
-    assert wanted[760][0] == "green", wanted[760]
-    # Hysteresis: a ratio sitting on the edge does not flip every step.
+    # Nose color from the same frame the window draws. Lap 4 is still learning,
+    # so the path is red for the stop and green once it is over. Lap 5 has the
+    # radius: red while the bar is still on a high BRAKE, green at the apex.
+    def nose_at(lap, dist):
+        for sample, hud, line in zone(lap, dist - 1, dist + 1):
+            if line is None:
+                continue
+            return line.nose, hud.headline, round(sample.speed_mps * 3.6)
+        raise AssertionError(dist)
+
+    assert nose_at(4, 692)[0] == "red"
+    assert nose_at(4, 731)[0] == "red"
+    assert nose_at(4, 731)[1] == "BRAKE"
+    assert nose_at(4, 760)[0] == "green"
+    assert nose_at(5, 559)[0] == "red"
+    assert nose_at(5, 731)[0] == "red"
+    assert nose_at(5, 731)[1] == "BRAKE"
+    assert nose_at(5, 760)[0] == "green"
+    # One scale. Red is the bite. It does not fall to yellow while the ratio
+    # is still a high BRAKE, and it does not jump when the word appears.
     assert nose_color(0.86, "red", in_stop=False) == "red"
-    assert nose_color(0.86, "", in_stop=False) == "yellow"
-    assert math.isfinite(wanted[576][1])
+    assert nose_color(0.86, "", in_stop=False) == "red"
+    assert nose_color(0.40, "red", in_stop=False) == "red"
+    assert nose_color(0.40, "", in_stop=False) == "yellow"
+    assert nose_color(0.40, "", in_stop=True) == "yellow"

@@ -129,10 +129,13 @@ class CoachSession:
             self.finish_times.append(sample.t)
             cues.extend(self._on_lap(finished, sample))
         if self.reference is None:
-            allow_intro = self.settings.verbosity != "quiet"
-            for text in self.beginner.feed(sample, allow_intro, max(8.0, self.settings.cooldown_s)):
-                kind = "warning" if text.startswith("ease the brake") or text.startswith("ease the throttle") else "other"
-                cues.append(self._cue(text, kind, sample))
+            # Beginner lines are voice. With voice off, this lap stays quiet.
+            # The incident path is the referenced coach, not a substitute.
+            if self.settings.voice_calls or self.settings.voice_beeps:
+                allow_intro = self.settings.verbosity != "quiet"
+                for text in self.beginner.feed(sample, allow_intro, max(8.0, self.settings.cooldown_s)):
+                    kind = "warning" if text.startswith("ease the brake") or text.startswith("ease the throttle") else "other"
+                    cues.append(self._cue(text, kind, sample))
         else:
             warning = self._incident_cue(sample)
             if warning is not None:

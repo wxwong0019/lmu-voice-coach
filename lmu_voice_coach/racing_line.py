@@ -26,20 +26,20 @@ LOOK_M = 170.0
 MIN_LAP_S = 80.0
 MAX_LAP_S = 200.0
 MIN_COVER = 0.85
-# a_req / a_max. Before the stop, red is the brake point itself (about the
-# same place the card says BRAKE) and yellow is only the short approach.
-# Once the stop is on, red stays while a real brake is still required — 0.75
-# of a harder decel turned the Fuji hairpin yellow at 692 m / 144 km/h with
-# the pedal still at 0.82 — and yellow is the trail as that ratio falls.
+# One scale, for every section, whether or not the brake word is already up.
+# Red is still a real brake (the bar's high BRAKE mark). Yellow is the short
+# trail after that mark has fallen. Green is at the apex speed. The edge
+# slides with speed; it does not jump when the word appears.
 # The nose keeps its color until the ratio clears the other edge.
-RED_ON = 0.90
-RED_OFF = 0.84
-YELLOW_ON = 0.78
-YELLOW_OFF = 0.72
-TRAIL_RED_ON = 0.50
-TRAIL_RED_OFF = 0.42
-TRAIL_YELLOW_ON = 0.16
-TRAIL_YELLOW_OFF = 0.09
+# Red is the bite: a_req has reached most of the braking this stop held,
+# which is when the bar's BRAKE call arrives. It stays red through that
+# stop until the ratio has fallen, so a high BRAKE mark is not painted
+# yellow. Yellow is the trail after that, and the early pedal before the
+# point. Green is the apex speed.
+RED_ON = 0.70
+RED_OFF = 0.30
+YELLOW_ON = 0.12
+YELLOW_OFF = 0.07
 
 
 @dataclass
@@ -225,10 +225,11 @@ def _dirty(window) -> bool:
 
 
 def _past_edge(sample) -> bool:
+    """Off when |lat| is past the nearest edge. No extra margin."""
     edge = abs(float(getattr(sample, "track_edge_m", 0.0) or 0.0))
     if edge < 0.5:
         return False
-    return abs(float(getattr(sample, "lateral_m", 0.0) or 0.0)) > edge + 1.5
+    return abs(float(getattr(sample, "lateral_m", 0.0) or 0.0)) > edge
 
 
 def _resample(window, length: float) -> list[LinePoint]:
@@ -409,47 +410,45 @@ class DrawPoint:
     centre: float
 
 
-def _edges(in_stop: bool) -> tuple[float, float, float, float]:
-    if in_stop:
-        return TRAIL_RED_ON, TRAIL_RED_OFF, TRAIL_YELLOW_ON, TRAIL_YELLOW_OFF
-    return RED_ON, RED_OFF, YELLOW_ON, YELLOW_OFF
-
-
 def nose_color(ratio: float, previous: str, *, in_stop: bool = False) -> str:
-    """Red, yellow, or green, held until the ratio clears the other edge."""
-    red_on, red_off, yellow_on, yellow_off = _edges(in_stop)
+    """Red, yellow, or green, held until the ratio clears the other edge.
+
+    ``in_stop`` is accepted so older callers still run. It does not change
+    the scale: the edge is the same before and after the brake word.
+    """
+    del in_stop
     if previous == "red":
-        if ratio >= red_off:
+        if ratio >= RED_OFF:
             return "red"
-        if ratio >= yellow_off:
+        if ratio >= YELLOW_OFF:
             return "yellow"
         return "green"
     if previous == "yellow":
-        if ratio >= red_on:
+        if ratio >= RED_ON:
             return "red"
-        if ratio >= yellow_off:
+        if ratio >= YELLOW_OFF:
             return "yellow"
         return "green"
-    if ratio >= red_on:
+    if ratio >= RED_ON:
         return "red"
-    if ratio >= yellow_on:
+    if ratio >= YELLOW_ON:
         return "yellow"
     return "green"
 
 
 def section_color(ratio: float, *, in_stop: bool = False) -> str:
-    """Color of a point on the path. No memory: distance decides it."""
-    red_on, _red_off, yellow_on, _yellow_off = _edges(in_stop)
-    if ratio >= red_on:
+    """Color of a point on the path. The same edges as the nose, with no memory."""
+    del in_stop
+    if ratio >= RED_ON:
         return "red"
-    if ratio >= yellow_on:
+    if ratio >= YELLOW_ON:
         return "yellow"
     return "green"
 
 
 def required_ratio(speed: float, target: float, remaining: float, decel: float) -> float:
     """a_req / a_max. Zero when the speed is already off or the apex is here."""
-    if decel < 0.5 or remaining < 2.0 or speed <= target + 0.4:
+    if decel < 0.5 or remaining < 2.0 or speed <= target + 1.0:
         return 0.0
     a_req = (speed * speed - target * target) / (2.0 * remaining)
     if a_req <= 0.0:
@@ -473,10 +472,17 @@ def lookahead_points(
     not colored for a distance that has just hit zero. The nose color is the
     first point, with hysteresis.
     """
-    if book is None or heading is None or bind is None or bind.target_mps <= 1.0 or bind.decel < 0.5:
+    if book is None or heading is None or bind is None or bind.decel < 0.5:
+        # No stop in front of the car. Holding the old red painted the rest
+        # of the lap. Green is the release; one sample of noise is the
+        # hysteresis on a real ratio, not a color with nothing behind it.
+        return [], "green"
+    # The stop is real and the apex speed is not measured yet. The whole
+    # path ahead is red, matching the bar. A wide-line speed is not invented.
+    unknown = bind.target_mps <= 1.0
+    if unknown and bind.phase != "brake":
         return [], previous if previous in ("red", "yellow", "green") else "green"
     origin = (x, z)
-    in_stop = bind.phase == "brake"
     drawn: list[DrawPoint] = []
     for point in stitched_points(book):
         forward, lateral = project_point(point.x, point.z, origin, heading)
@@ -489,19 +495,27 @@ def lookahead_points(
         half = abs(point.edge) if abs(point.edge) > 0.5 else 0.0
         centre = -point.lat
         remaining = bind.distance_m - forward
-        if remaining < 2.0:
+        if unknown:
+            # No apex speed yet. Red until this stop is over. Do not invent one.
+            ratio = 1.0
+        elif remaining < 2.0:
             # At the apex the target has to become the next corner. Until
             # this frame's bind switches, the exit stays green.
             ratio = 0.0
         else:
             ratio = required_ratio(speed, bind.target_mps, remaining, bind.decel)
-        drawn.append(DrawPoint(forward, lateral, section_color(ratio, in_stop=in_stop), half, centre))
+        drawn.append(DrawPoint(forward, lateral, section_color(ratio), half, centre))
     drawn.sort(key=lambda item: item.forward)
     if not drawn:
+        if unknown:
+            return [], "red"
         return [], previous if previous in ("red", "yellow", "green") else "green"
-    nose_ratio = required_ratio(speed, bind.target_mps, max(bind.distance_m, 0.0), bind.decel)
+    if unknown:
+        nose_ratio = 1.0
+    else:
+        nose_ratio = required_ratio(speed, bind.target_mps, max(bind.distance_m, 0.0), bind.decel)
     # The nose is the car, not the first stored point a few metres ahead.
-    color = nose_color(nose_ratio, previous if previous in ("red", "yellow", "green") else "", in_stop=in_stop)
+    color = nose_color(nose_ratio, previous if previous in ("red", "yellow", "green") else "")
     return drawn, color
 
 
@@ -539,19 +553,23 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
         slip=sample.rear_slip,
         closed_dist=closed_dist,
         committed_m=committed_m,
+        accel_g=accel_g,
     )
     if bind.target_mps > 1.0 and _not_a_stop(
         sample.speed_mps, bind.target_mps, sample.steering, sample.brake, accel_g, sample.lat_g,
     ):
         # The card has already decided this bend is holdable. The line follows.
         bind = Bind("none", 0.0, 0.0, 0.0)
+    # A learning stop has no apex speed yet. The nose still follows the bar:
+    # red while that stop is the BRAKE call. Dropping it left the line green.
+    use = bind if bind.target_mps > 1.0 or bind.phase == "brake" else None
     points, nose = lookahead_points(
         book,
         x=sample.x,
         z=sample.z,
         heading=heading,
         speed=sample.speed_mps,
-        bind=bind if bind.target_mps > 1.0 else None,
+        bind=use,
         previous=previous_color,
     )
     off = chevron_off(sample.lateral_m, sample.track_edge_m)
