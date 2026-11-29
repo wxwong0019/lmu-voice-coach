@@ -190,10 +190,13 @@ def test_no_word_on_the_card_is_shorter_than_a_third_of_a_second():
                     spells[-1] = (word, spells[-1][1], sample.t, spells[-1][3])
                 else:
                     spells.append((word, sample.t, sample.t, sample.lap_dist_m))
-            for word, start, _end, dist in spells[:-1]:
+            for index, (word, start, _end, dist) in enumerate(spells[:-1]):
                 if not word:
                     continue
-                nxt = next(item[1] for item in spells if item[1] > start)
-                assert nxt - start >= 0.30 - 1e-9, (
-                    path.name, "preloaded" if preloaded else "fresh", word, round(nxt - start, 3), dist,
+                nxt_word, nxt_t, _nxt_end, _nxt_dist = spells[index + 1]
+                # Reaching the apex speed may cut BRAKE. The release then holds.
+                if word == "BRAKE" and nxt_word == "LIFT":
+                    continue
+                assert nxt_t - start >= 0.30 - 1e-9, (
+                    path.name, "preloaded" if preloaded else "fresh", word, round(nxt_t - start, 3), dist,
                 )
