@@ -148,6 +148,14 @@ def test_v041_hairpin_brake_and_the_line():
     assert second, "the second turn was not kept"
     assert max(abs(point.lat) for point in second[0].points) < 8.0
 
+    # The nose is the card's word. A high BRAKE mark is red on the same frame.
+    disagree = [
+        (round(sample.lap_dist_m), hud.headline, round(hud.target_brake, 2), line.nose)
+        for sample, (hud, line) in zip(samples, frames)
+        if hud is not None and line is not None and hud.headline == "BRAKE" and hud.target_brake >= 0.5 and line.nose != "red"
+    ]
+    assert not disagree, disagree[:6]
+
     def zone(lap, start, end):
         return [
             (sample, hud, line)

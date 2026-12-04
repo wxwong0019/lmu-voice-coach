@@ -604,6 +604,17 @@ class Engine:
                 dt = min(0.25, sample.t - prev_t)
                 if dt >= 0.02:
                     accel = (sample.speed_mps - prev_v) / dt / 9.81
+        hud = getattr(self.session, "_last_hud", None)
+        shown_word = None
+        shown_signed = None
+        if hud is not None:
+            # The card for this frame. The nose paints this word and mark,
+            # not a second pedal calculated beside it.
+            shown_word = getattr(hud, "headline", "") or ""
+            if shown_word in ("BRAKE", "LIFT"):
+                shown_signed = -float(getattr(hud, "target_brake", 0.0) or 0.0)
+            else:
+                shown_signed = float(getattr(hud, "target_throttle", 0.0) or 0.0)
         view, nose = build_line_view(
             sample,
             getattr(self, "_line_prev", None),
@@ -616,6 +627,8 @@ class Engine:
             closed_dist=getattr(latch, "_closed_dist", None) if latch is not None else None,
             committed_m=getattr(latch, "_committed_m", None) if latch is not None else None,
             accel_g=accel,
+            shown_word=shown_word,
+            shown_signed=shown_signed,
         )
         self._line_nose = nose
         self._line_prev = sample

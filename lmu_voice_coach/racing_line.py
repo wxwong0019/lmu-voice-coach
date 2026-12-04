@@ -411,21 +411,16 @@ class DrawPoint:
 
 
 def nose_from_mark(signed: float, word: str, previous: str) -> str:
-    """Color at the car, from the same mark the bar is showing.
+    """Color at the car from the word and mark the card is already showing.
 
-    BRAKE is red. LIFT is yellow. A throttle word is green, even when the
-    path ahead is already red. The mark slides through the line, so the
-    color is not swapped by the word appearing.
+    ``signed`` and ``word`` are that frame's latched pedal, not a second
+    calculation. BRAKE is red, LIFT is yellow, and a throttle word is green
+    even when the path ahead is already red.
     """
-    mark = -signed if signed < 0.0 else 0.0
-    if word == "BRAKE" or mark >= 0.42:
+    del signed, previous
+    if word == "BRAKE":
         return "red"
-    # The bar holds BRAKE while the mark walks across the line. Stay red
-    # until the walk is clearly into LIFT, so the nose does not go yellow
-    # on the same stop.
-    if previous == "red" and mark >= 0.32:
-        return "red"
-    if word == "LIFT" or mark >= 0.05:
+    if word == "LIFT":
         return "yellow"
     return "green"
 
@@ -548,9 +543,13 @@ class LineView:
     off: bool = False
 
 
-def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_g: float, decel_g: float, previous_color: str, closed_dist=None, committed_m=None, accel_g=None) -> tuple[LineView, str]:
-    """One frame. The corner is the card's corner."""
-    from .plan import _not_a_stop, look_bind, pedal_target
+def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_g: float, decel_g: float, previous_color: str, closed_dist=None, committed_m=None, accel_g=None, shown_word: str | None = None, shown_signed: float | None = None) -> tuple[LineView, str]:
+    """One frame. The corner is the card's corner.
+
+    ``shown_word`` and ``shown_signed`` are the pedal the card is already
+    painting this frame. The nose uses those. It does not calculate another.
+    """
+    from .plan import _not_a_stop, look_bind
 
     heading = None
     if previous is not None:
@@ -583,7 +582,7 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
     # A learning stop has no apex speed yet. The sections still follow the
     # stop. The color at the car is the bar's mark, applied below.
     use = bind if bind.target_mps > 1.0 or bind.phase == "brake" else None
-    points, _ratio_nose = lookahead_points(
+    points, ratio_nose = lookahead_points(
         book,
         x=sample.x,
         z=sample.z,
@@ -592,27 +591,11 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
         bind=use,
         previous=previous_color,
     )
-    pedal = pedal_target(
-        speed_mps=sample.speed_mps,
-        dist_m=sample.lap_dist_m,
-        length_m=sample.track_length_m,
-        curve=curve,
-        brake=sample.brake,
-        lat_g=sample.lat_g,
-        slip=sample.rear_slip,
-        off_track=chevron_off(sample.lateral_m, sample.track_edge_m),
-        aggression=aggression,
-        lat_limit_g=lat_limit_g,
-        decel_g=decel_g,
-        yaw_rate=sample.yaw_rate,
-        steer=sample.steering,
-        front_slip=getattr(sample, "front_slip", 0.0),
-        throttle=sample.throttle,
-        accel_g=accel_g,
-        closed_dist=closed_dist,
-        committed_m=committed_m,
-    )
-    nose = nose_from_mark(pedal.signed, pedal.word, previous_color)
+    if shown_word is None:
+        # No card this frame. The sections' own nose is only a fallback.
+        nose = ratio_nose if ratio_nose in ("red", "yellow", "green") else "green"
+    else:
+        nose = nose_from_mark(0.0 if shown_signed is None else shown_signed, shown_word, previous_color)
     # The bumper is the car. Further along, the ratio keeps its own edge,
     # so red can sit ahead while the nose is still the bar's color.
     bumped = []
