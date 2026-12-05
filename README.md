@@ -90,6 +90,8 @@ Position, size, opacity, and the hotkey are written to `%APPDATA%\LMUVoiceCoach\
 
 The picture updates about 25 times a second, and the window redraws only when a number on it changes. Building that picture is skipped entirely while the overlay is off, so the 20 Hz coaching loop is unchanged until you enable it.
 
+Turning the overlay on also opens a second window you can drag to the right of the bar. It shows an approximate lane, your fastest clean line through each corner, and one chevron at the car. The line is colored by how hard you still need to brake for the corner ahead: red while a real brake is still required, yellow for the short trail, green once the speed is off or the bend can be held. It uses the same corner and the same braking you have shown the bar. It does not draw into the game, and it does not try to copy Le Mans Ultimate's own racing line.
+
 ## Turn on live data
 
 The coach reads shared memory. It does not write into the game folder.

@@ -14,6 +14,7 @@ from .maps import normalise
 from .models import display_speed
 from .overlay import HOTKEYS, clamp_opacity, clamp_position, clamp_scale, normalise_hotkey
 from .markers import GlobalKeyWatcher
+from .line_window import LineWindow
 from .overlay_window import GlobalHotkey, OverlayWindow
 from .speech import make_speaker
 from .store import Store
@@ -46,6 +47,13 @@ class CoachApp:
             get_adjust=lambda: bool(self.overlay_move.get()),
             on_move=self._overlay_moved,
             on_scale=self._overlay_scaled,
+        )
+        self.line_win = LineWindow(
+            self.root,
+            get_settings=lambda: self.engine.settings,
+            get_frame=self.engine.copy_line,
+            get_adjust=lambda: bool(self.overlay_move.get()),
+            on_move=self._line_moved,
         )
         self.hotkey = GlobalHotkey(self.root, self._on_hotkey, 1)
         self.mark_hotkey = GlobalKeyWatcher(self._on_mark)
@@ -308,7 +316,9 @@ class CoachApp:
     def _sync_overlay(self) -> None:
         if not getattr(self, "_ui_ready", False):
             return
-        self.overlay_win.set_visible(bool(self.engine.settings.overlay_enabled))
+        shown = bool(self.engine.settings.overlay_enabled)
+        self.overlay_win.set_visible(shown)
+        self.line_win.set_visible(shown)
 
     def _on_hotkey(self) -> None:
         now = time.monotonic()
@@ -322,6 +332,13 @@ class CoachApp:
         settings = self.engine.settings
         settings.overlay_x = clamp_position(x, settings.overlay_x)
         settings.overlay_y = clamp_position(y, settings.overlay_y)
+        self.engine.store.save_settings(settings)
+
+    def _line_moved(self, x: int, y: int) -> None:
+        settings = self.engine.settings
+        settings.line_x = clamp_position(x, settings.line_x)
+        settings.line_y = clamp_position(y, settings.line_y)
+        settings.line_placed = True
         self.engine.store.save_settings(settings)
 
     def _overlay_scaled(self, scale: float) -> None:
@@ -472,6 +489,7 @@ class CoachApp:
         self.hotkey.stop()
         self.mark_hotkey.stop()
         self.overlay_win.close()
+        self.line_win.close()
         self.engine.stop()
         self.root.destroy()
 

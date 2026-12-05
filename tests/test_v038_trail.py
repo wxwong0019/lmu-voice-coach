@@ -316,7 +316,9 @@ def test_fuji_blank_file_trails_instead_of_clearing():
         )
     for zone, row in seen.items():
         assert row["pedal"], zone
-        assert row["brake"], zone
+        # BRAKE is the bite's gap. An early pedal on a known corner is LIFT
+        # until that gap arrives, and it must not clear the card.
+        assert row["brake"] or row["lift"], zone
         assert row["blank"] == 0
-        assert row["faded"], zone
+        assert row["faded"] or row["lift"], zone
     assert any(row["lift"] for row in seen.values())

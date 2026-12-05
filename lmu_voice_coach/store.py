@@ -27,6 +27,7 @@ class Store:
         self.pro_path = self.root / "pro_laps.json"
         self.cues_path = self.root / "learned_cues.json"
         self.curve_path = self.root / "speed_curves.json"
+        self.line_path = self.root / "racing_lines.json"
         self.settings_path = self.root / "settings.json"
         self.sessions = self.root / "sessions"
         self.sessions.mkdir(parents=True, exist_ok=True)
@@ -35,6 +36,7 @@ class Store:
         self._pro = self._read_json(self.pro_path)
         self._cues = self._read_json(self.cues_path)
         self._curves = self._read_json(self.curve_path)
+        self._lines = self._read_json(self.line_path)
 
     def key(self, track: str, car: str) -> str:
         return f"{track.strip()}|{car.strip()}"
@@ -135,6 +137,9 @@ class Store:
             "wheel_id",
             "wheel_name",
             "wheel_button",
+            "line_x",
+            "line_y",
+            "line_placed",
         ):
             if name in raw:
                 setattr(settings, name, raw[name])
@@ -169,6 +174,10 @@ class Store:
         except (TypeError, ValueError):
             settings.wheel_button = -1
         settings.overlay_x = clamp_position(settings.overlay_x, 80)
+        settings.line_x = clamp_position(getattr(settings, "line_x", 680), 680)
+        settings.line_y = clamp_position(getattr(settings, "line_y", 80), 80)
+        if not isinstance(getattr(settings, "line_placed", False), bool):
+            settings.line_placed = False
         settings.overlay_y = clamp_position(settings.overlay_y, 80)
         settings.overlay_scale = clamp_scale(settings.overlay_scale)
         settings.overlay_opacity = clamp_opacity(settings.overlay_opacity)
@@ -205,8 +214,31 @@ class Store:
                 "wheel_id": getattr(settings, "wheel_id", "") or "",
                 "wheel_name": getattr(settings, "wheel_name", "") or "",
                 "wheel_button": int(getattr(settings, "wheel_button", -1)),
+                "line_x": int(getattr(settings, "line_x", 680)),
+                "line_y": int(getattr(settings, "line_y", 80)),
+                "line_placed": bool(getattr(settings, "line_placed", False)),
             },
         )
+
+    def get_line(self, track: str, car: str):
+        """Saved corner shapes for this car, or nothing if this combo is new."""
+        from .racing_line import line_from_json
+
+        raw = self._lines.get(self.key(track, car))
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return line_from_json(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def save_line(self, track: str, car: str, book) -> None:
+        from .racing_line import line_to_json
+
+        if not track or not car or book is None or not getattr(book, "turns", None):
+            return
+        self._lines[self.key(track, car)] = line_to_json(book)
+        self._write_json(self.line_path, self._lines)
 
     def write_summary(self, session_dir: Path, payload: dict, maps: dict[str, str]) -> Path:
         session_dir.mkdir(parents=True, exist_ok=True)

@@ -139,6 +139,7 @@ def test_the_word_does_not_flicker_and_the_mark_does_not_jump():
     for path in paths:
         samples, frames = _replay(path)
         spells = []
+        released = False
         for sample, state in zip(samples, frames):
             if state is None or sample.in_pits:
                 continue
@@ -147,9 +148,16 @@ def test_the_word_does_not_flicker_and_the_mark_does_not_jump():
             if spells and spells[-1][0] == word:
                 spells[-1] = (word, spells[-1][1], sample.t)
             else:
-                if spells and spells[-1][0] == "LIFT" and word == "BRAKE":
+                # LIFT after BRAKE is the release. Going back to BRAKE is a
+                # bounce. LIFT before the first BRAKE is the early pedal, and
+                # the point may still arrive.
+                if spells and spells[-1][0] == "LIFT" and word == "BRAKE" and released:
                     raise AssertionError(f"{path.name} went back to BRAKE at {sample.lap_dist_m:.0f} m")
                 spells.append((word, sample.t, sample.t))
+            if word == "BRAKE":
+                released = True
+            elif word in ("", "FULL", "MORE", "GENTLE", "STEADY"):
+                released = False
         for index, (word, start, _end) in enumerate(spells[:-1]):
             nxt = spells[index + 1][1]
             nxt_word = spells[index + 1][0]

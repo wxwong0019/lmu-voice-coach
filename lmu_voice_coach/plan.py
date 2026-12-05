@@ -77,6 +77,9 @@ class SpeedCurve:
     length_m: float
     bin_m: float = BIN_M
     observations: list[list[float]] = field(default_factory=list)
+    # Tightest chord in each bin. A wide line is kept in ``observations`` for
+    # the "is this a bend" test, and it must not outvote this.
+    tightest: list[float] = field(default_factory=list)
     seen: int = 0
     last_dist: float | None = None
     recent: list = field(default_factory=list)
@@ -99,6 +102,8 @@ class SpeedCurve:
         count = self.bins()
         if len(self.observations) < count:
             self.observations.extend([] for _ in range(count - len(self.observations)))
+        if len(self.tightest) < count:
+            self.tightest.extend(0.0 for _ in range(count - len(self.tightest)))
 
     def add(self, dist_m: float, kappa: float) -> None:
         if self.length_m <= 0 or kappa <= 0:
@@ -108,10 +113,43 @@ class SpeedCurve:
         bucket = self.observations[index]
         # A wider line from a slow lap must not erase the corner already learned.
         if bucket and kappa < min(bucket) * 0.75:
+            # The radius reference still keeps a tighter chord already stored.
             return
         bucket.append(kappa)
         if len(bucket) > 9:
             del bucket[:-9]
+        # The target uses the tightest real chord. Later wide laps stay in the
+        # bucket and must not pull this back down. A spin kink is above KAPPA_MAX
+        # and never gets here.
+        if KAPPA_MIN < kappa <= KAPPA_MAX and kappa > self.tightest[index]:
+            self.tightest[index] = kappa
+
+    def _bin_tight(self, index: int) -> float | None:
+        count = self.bins()
+        if count == 0:
+            return None
+        index %= count
+        stored = self.tightest[index] if index < len(self.tightest) else 0.0
+        if KAPPA_MIN < stored <= KAPPA_MAX:
+            return stored
+        best = 0.0
+        bucket = self.observations[index] if index < len(self.observations) else []
+        for value in bucket:
+            if KAPPA_MIN < value <= KAPPA_MAX and value > best:
+                best = value
+        return best or None
+
+    def tight_at(self, dist_m: float) -> float | None:
+        """Tightest real chord in this bin. A wide-line median does not vote.
+
+        Neighbours are not copied in. One tight spike must not paint the
+        metres beside it as the same slow corner.
+        """
+        self._grow()
+        count = self.bins()
+        if count == 0:
+            return None
+        return self._bin_tight(int(dist_m / self.bin_m) % count)
 
     def kappa_at(self, dist_m: float) -> float | None:
         """Median curvature of this metre and its neighbours. One noisy chord cannot win."""
@@ -204,6 +242,9 @@ def curve_from_points(points, length_m: float, lat_limit: float) -> SpeedCurve:
         kappa = lat_limit / (speed * speed)
         curve.add(dist, kappa)
         curve.add(dist, kappa)
+        # The point is a known stop. Geometry alone is one bin, which is not
+        # a measured corner; the apex row is what the card brakes for.
+        curve.apexes.append((dist, speed, max(speed, float(getattr(point, "entry_mps", speed) or speed)), 12.0))
     # A saved corner is a reference, not a cold out-lap.
     curve.best_time = 90.0
     return curve
@@ -236,6 +277,9 @@ def learn_curve(curve: SpeedCurve | None, samples, lat_limit: float) -> SpeedCur
             continue
         before, here, after = curve.recent
         if _slipped(before) or _slipped(here) or _slipped(after) or here.speed_mps < 12.0:
+            continue
+        if getattr(here, "lap_invalid", False) or _past_edge(before) or _past_edge(here) or _past_edge(after):
+            # An off or a lap the game has already thrown out is not the radius.
             continue
         kappa = _kappa(before, here, after)
         if kappa is None or not (KAPPA_MIN < kappa < KAPPA_MAX):
@@ -329,6 +373,9 @@ def _finish_lap(curve: SpeedCurve, lap) -> None:
         # A full lap saw the whole track. Its stops replace the list.
         curve.apexes = list(apexes)
         return
+    # A harder bite at one corner raises that corner even when the lap
+    # is not a new best. The apex speed stays. A gentle pass cannot lower it.
+    _raise_bites(curve, apexes)
     if curve.best_time is None:
         # No full lap yet. Keep what was loaded, and add this lap's corners.
         _install_apexes(curve, apexes, authoritative=True)
@@ -342,6 +389,23 @@ def _finish_lap(curve: SpeedCurve, lap) -> None:
         if curve.kappa_at(new[0]) is not None:
             continue
         curve.apexes.append(new)
+
+
+def _raise_bites(curve: SpeedCurve, apexes) -> None:
+    """A later clean pass can raise the braking this corner held.
+
+    The whole lap does not have to be a new best. The apex speed is left
+    alone, so a slow pass cannot lower the reference.
+    """
+    for new in apexes:
+        if len(new) < 4 or new[3] < 4.0:
+            continue
+        for index, old in enumerate(curve.apexes):
+            if not _apex_near(curve, new[0], old[0]):
+                continue
+            if new[3] > old[3] + 0.25:
+                curve.apexes[index] = (old[0], old[1], old[2], new[3])
+            break
 
 
 def _apex_near(curve: SpeedCurve, dist_a: float, dist_b: float) -> bool:
@@ -383,6 +447,7 @@ def curve_to_json(curve: SpeedCurve) -> dict:
     observations = []
     for bucket in curve.observations:
         observations.append([round(float(value), 5) for value in bucket[-9:]])
+    tightest = [round(float(value), 5) if value > KAPPA_MIN else 0.0 for value in curve.tightest]
     apexes = []
     for dist_m, apex_speed, entry_speed, decel in export_apexes(curve):
         apexes.append([
@@ -396,6 +461,7 @@ def curve_to_json(curve: SpeedCurve) -> dict:
         "length_m": round(float(curve.length_m), 1),
         "bin_m": float(curve.bin_m),
         "observations": observations,
+        "tightest": tightest,
         "apexes": apexes,
         "peak_decel": round(float(curve.peak_decel), 2),
         "lat_peak": round(float(getattr(curve, "lat_peak", 0.0) or 0.0), 2),
@@ -428,7 +494,11 @@ def _drop_bad_apexes(curve: SpeedCurve) -> None:
         dist, speed = float(row[0]), float(row[1])
         if speed < STALL_MPS:
             continue
-        kappa = curve.kappa_at(dist)
+        # The tight chord, not the wide-line median. A wide measurement used
+        # to call the hold speed ~220 km/h and throw out the real apex.
+        kappa = curve.tight_at(dist)
+        if kappa is None:
+            kappa = curve.kappa_at(dist)
         if kappa is not None and kappa < KAPPA_MIN:
             # The line here is a straight. This stored speed is not a corner.
             continue
@@ -440,8 +510,20 @@ def _drop_bad_apexes(curve: SpeedCurve) -> None:
         replaced = False
         for index, old in enumerate(kept):
             if _apex_near(curve, dist, old[0]):
-                # One corner. Keep the one the radius can actually hold.
-                if speed > old[1]:
+                # One corner. A faster number from a wide line must not
+                # replace the apex the radius can actually hold.
+                if kappa is not None and KAPPA_MIN <= kappa <= KAPPA_MAX:
+                    usable = curve.lat_peak if curve.lat_peak > 1.0 else 12.0
+                    hold = math.sqrt(usable / kappa)
+
+                    def _score(value: float, ceiling: float = hold) -> float:
+                        if value > ceiling * 1.15:
+                            return -1.0
+                        return value
+
+                    if _score(speed) > _score(old[1]):
+                        kept[index] = row
+                elif speed > old[1]:
                     kept[index] = row
                 replaced = True
                 break
@@ -475,6 +557,22 @@ def curve_from_json(raw: dict) -> SpeedCurve | None:
                 if number is not None and number > 0.0:
                     kept.append(number)
             curve.observations[index] = kept
+    tight_raw = raw.get("tightest")
+    if isinstance(tight_raw, list):
+        for index, value in enumerate(tight_raw):
+            if index >= len(curve.tightest):
+                break
+            number = _finite(value, 0.0, 1.0)
+            if number is not None and KAPPA_MIN < number <= KAPPA_MAX:
+                curve.tightest[index] = number
+    # A map saved before the tight radius was stored: the tightest chord
+    # already in the bin is that radius. The median is what hid it.
+    for index, bucket in enumerate(curve.observations):
+        if index >= len(curve.tightest):
+            break
+        for value in bucket:
+            if KAPPA_MIN < value <= KAPPA_MAX and value > curve.tightest[index]:
+                curve.tightest[index] = value
     apexes = []
     for row in raw.get("apexes") or []:
         if not isinstance(row, (list, tuple)) or len(row) < 4:
@@ -642,14 +740,50 @@ def _stop_of(lap, index) -> tuple:
     gap = sample.lap_dist_m - entry.lap_dist_m
     if gap < 12.0:
         return (sample.lap_dist_m, sample.speed_mps, entry.speed_mps, 0.0)
-    decel = (entry.speed_mps * entry.speed_mps - sample.speed_mps * sample.speed_mps) / (2.0 * gap)
+    # The average from the first touch to the minimum includes the coast
+    # after an early pedal. That made a 14 m/s² bite look like 5 m/s², so
+    # the brake point sat on the early touch and aggression could not move it.
+    # The bite is the hardest third of a second the pedal was actually working.
+    decel = _bite_decel(lap, onset, index)
+    if decel < 4.0:
+        decel = (entry.speed_mps * entry.speed_mps - sample.speed_mps * sample.speed_mps) / (2.0 * gap)
     if decel < 4.0:
         return (sample.lap_dist_m, sample.speed_mps, entry.speed_mps, 0.0)
     return (sample.lap_dist_m, sample.speed_mps, entry.speed_mps, decel)
 
 
+def _bite_decel(lap, onset: int, apex: int) -> float:
+    """Hardest ~0.35 s of this stop while the pedal is in the bite, in m/s²."""
+    peak = 0.0
+    last = min(apex, len(lap) - 1)
+    for index in range(onset, last):
+        if lap[index].brake < 0.50:
+            continue
+        cursor = index
+        while cursor < last and lap[cursor].t < lap[index].t + 0.35:
+            cursor += 1
+        dt = lap[cursor].t - lap[index].t
+        if dt < 0.22:
+            continue
+        window = lap[index:cursor + 1]
+        if min(item.brake for item in window) < 0.40:
+            continue
+        decel = (lap[index].speed_mps - lap[cursor].speed_mps) / dt
+        if decel > peak:
+            peak = decel
+    return peak
+
+
 def _slipped(sample) -> bool:
     return abs(getattr(sample, "rear_slip", 0.0) or 0.0) > 3.5
+
+
+def _past_edge(sample) -> bool:
+    """True when the car is outside the nearest edge. The far curb is not in the sample."""
+    edge = abs(float(getattr(sample, "track_edge_m", 0.0) or 0.0))
+    if edge < 0.5:
+        return False
+    return abs(float(getattr(sample, "lateral_m", 0.0) or 0.0)) > edge + 1.5
 
 
 def _kappa(before, here, after) -> float | None:
@@ -728,13 +862,19 @@ def pedal_target(
     else:
         loose = rear_loose
     agree = yaw_agrees(steer, yaw_rate, speed_mps, lat_g) and not loose
-    phase, demand, distance, safe = _binding(
+    chosen = _binding(
         speed_mps, dist_m, length_m, curve, lat_limit, share, long_max,
         yaw_rate=yaw_rate if agree else 0.0,
         brake=brake,
         closed_dist=closed_dist,
         committed_m=committed_m,
+        accel_g=accel_g,
     )
+    phase, demand, distance, safe = chosen.phase, chosen.demand, chosen.distance_m, chosen.target_mps
+    if phase == "none":
+        # Upcoming corner stays on ``chosen`` for the line. The card has
+        # no target until the stop is the word.
+        demand, distance, safe = 0.0, 0.0, 0.0
     if _not_a_stop(speed_mps, safe, steer, brake, accel_g, lat_g):
         phase, demand, distance, safe = "none", 0.0, 0.0, 0.0
     above = safe > 0.0 and speed_mps > safe + 1.0
@@ -759,8 +899,17 @@ def pedal_target(
         # finish the release.
         if safe > 1.0 and speed_mps > safe:
             left = _speed_left_mark(speed_mps, safe)
-            if signed > -0.05:
+            if signed > -0.05 and speed_mps <= safe + NEAR_TARGET_MPS:
+                # At the apex speed the wheel may finish the release.
                 pass
+            elif signed > -0.05 and speed_mps > safe + NEAR_TARGET_MPS:
+                # Lock zeroed the mark while he is still fast. Put the brake
+                # back only for the slice the tyre has not already used.
+                # A full circle stays at 0: that is not a release and not a
+                # second full stop.
+                circle_cap = long_left / max(long_max, 1.0)
+                if circle_cap >= 0.15:
+                    signed = max(left, -circle_cap)
             elif speed_mps > safe + NEAR_TARGET_MPS and (abs(steer) > 0.08 or abs(lat_g) > 0.50):
                 signed = min(signed, left)
             elif speed_mps > safe + NEAR_TARGET_MPS:
@@ -773,16 +922,21 @@ def pedal_target(
             # The wheel can only take the mark lower.
             signed = max(signed, _release_mark(speed_mps, safe))
             kind = "trail" if signed > -0.05 else "brake"
-        elif phase == "ready" and brake >= BRAKE_IN_USE:
-            # The point is still ahead. This braking is not the stop.
-            signed, kind, bound = 0.0, "clear", False
-        elif phase == "ready" and long_left >= 0.08 * long_max:
+        elif phase == "ready" and brake < BRAKE_IN_USE and long_left >= 0.08 * long_max:
+            # Foot still up, point still ahead. READY is that preview.
+            # A pedal that is already down does not come through here: the
+            # mark above is the speed still left, so the word is BRAKE while
+            # that speed is real and LIFT only as it arrives.
             signed, kind = -0.32, "ready"
         elif signed > -0.05:
             # Apex lock, or the circle is full. The mark is 0 and the bar stays.
             kind = "trail"
         else:
             kind = "brake"
+        # A loaded tyre is not a full stop. A one-frame g spike must not
+        # put the mark back to a hard brake either.
+        if abs(lat_g) >= 1.32 and signed < -0.74:
+            signed = -0.74
     elif not _road_known(curve, dist_m, length_m) and (
         abs(steer) < 0.10 and abs(lat_g) < 0.80 or brake >= BRAKE_IN_USE
     ):
@@ -801,9 +955,44 @@ def pedal_target(
         else:
             kind = "go"
     word, reason = _label(signed, kind, real, above, distance)
+    # A full circle zeros the mark. With the pedal still down that used to
+    # clear the word, so the bar went blank in the middle of the stop.
+    if (
+        word == ""
+        and reason == "trail"
+        and brake >= BRAKE_IN_USE
+        and phase == "brake"
+        and above
+        and abs(lat_g) >= 1.20
+    ):
+        # The tyre is full and he is still above the apex. A light word
+        # keeps the card up. Wheel lock at the apex is left at nothing.
+        word = "LIFT"
+        if signed > -0.05:
+            signed = -0.18
     # Full circle, and this sample is not a stop. A firm mark must not linger.
     drop_firm = word == "STEADY" and abs(lat_g) >= 1.20 and phase == "none"
     return Pedal(signed, word, reason, above, real, distance, safe, drop_firm, bound)
+
+
+def _chord_of_stored_apex(curve, dist, length, travelled, kappa_target) -> bool:
+    """True when this chord is the radius of a stop already stored.
+
+    The tight bins start before the speed minimum. Calling them on their own
+    used the lap's hardest decel instead of the bite this stop held.
+    """
+    if curve is None or length <= 100:
+        return False
+    at = (dist + travelled) % length
+    for apex_dist, apex_speed, _entry, apex_decel in curve.apexes:
+        if apex_decel < 4.0:
+            continue
+        delta = abs((at - apex_dist + length * 0.5) % length - length * 0.5)
+        if delta > 80.0:
+            continue
+        if kappa_target >= apex_speed - 2.0:
+            return True
+    return False
 
 
 def _slower_apex_not_yet_due(speed, dist, length, curve, long_max, share, lat_limit, travelled, kappa_target) -> bool:
@@ -945,30 +1134,54 @@ def _tight_kappa(curve, dist: float, length: float) -> float | None:
     if curve is None:
         return None
     if length <= 100:
-        kappa = curve.kappa_at(dist)
+        kappa = curve.tight_at(dist)
         return kappa if kappa is not None and kappa >= KAPPA_MIN else None
     best = None
     step = max(curve.bin_m, 1.0)
     travelled = -CORNER_SPAN_M
     while travelled <= CORNER_SPAN_M:
-        kappa = curve.kappa_at((dist + travelled) % length)
+        kappa = curve.tight_at((dist + travelled) % length)
         if kappa is not None and KAPPA_MIN <= kappa <= KAPPA_MAX and (best is None or kappa > best):
             best = kappa
         travelled += step
     return best
 
 
+def _apex_chord(curve, dist: float, length: float) -> bool:
+    """True when a chord has been measured on the apex, not only on the entry.
+
+    The entry is a wide arc. Using it before the apex exists called a
+    67 km/h stop a 178 km/h bend.
+    """
+    if curve is None:
+        return False
+    span = curve.length_m if curve.length_m > 100 else length
+    if span <= 100:
+        return curve._bin_tight(int(dist / max(curve.bin_m, 1.0))) is not None
+    step = max(curve.bin_m, 1.0)
+    travelled = -20.0
+    while travelled <= 20.0:
+        if curve._bin_tight(int(((dist + travelled) % span) / step)) is not None:
+            return True
+        travelled += step
+    return False
+
+
 def _grip_speed(curve, dist, lat_limit: float, share: float, stored: float, length: float = 0.0) -> float | None:
     """Speed the tightest radius of this corner can hold.
 
-    With no measured radius yet, a real stored stop is the stand-in. A stall
-    is neither.
+    With no apex chord yet, a real stored stop is the stand-in. A wide entry
+    must not replace it. Once the apex has been measured, that radius is the
+    target, including when it is faster than the speed he happened to carry.
+    A stall is neither.
     """
-    kappa = _tight_kappa(curve, dist, length if length > 100 else (curve.length_m if curve is not None else 0.0))
-    if kappa is not None:
-        # ``lat_limit`` is already the usable grip. Callers apply the out-lap
-        # factor once, so a cold lap is not discounted twice.
-        return _speed_for_kappa(kappa, lat_limit, share)
+    span = length if length > 100 else (curve.length_m if curve is not None else 0.0)
+    if _apex_chord(curve, dist, span):
+        kappa = _tight_kappa(curve, dist, span)
+        if kappa is not None:
+            # ``lat_limit`` is already the usable grip. Callers apply the out-lap
+            # factor once, so a cold lap is not discounted twice.
+            return _speed_for_kappa(kappa, lat_limit, share)
     if stored >= STALL_MPS:
         return stored
     return None
@@ -986,7 +1199,7 @@ def _corner_targets(curve, dist: float, length: float, look: float, lat_limit: f
     found = []
     travelled = step
     while travelled <= look:
-        kappa = curve.kappa_at((dist + travelled) % length)
+        kappa = curve.tight_at((dist + travelled) % length)
         if kappa is not None and KAPPA_MIN <= kappa <= KAPPA_MAX:
             found.append((travelled, kappa))
         travelled += step
@@ -1003,6 +1216,9 @@ def _corner_targets(curve, dist: float, length: float, look: float, lat_limit: f
         peak = max(item[1] for item in group)
         # The first metre that is actually this tight. A constant arc must not
         # put its apex at the far end, or the brake point lands inside the bend.
+        # One bin is a spike. A corner is a run of chords.
+        if len(group) < 2:
+            continue
         tight = [item for item in group if item[1] >= peak * 0.95]
         apex_at = tight[0][0]
         corners.append((apex_at, _speed_for_kappa(peak, lat_limit, share)))
@@ -1040,7 +1256,27 @@ def _closed_corner(dist: float, length: float, closed) -> bool:
     return delta < SAME_CORNER_M + 8.0
 
 
-def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0, brake=0.0, closed_dist=None, committed_m=None):
+@dataclass(frozen=True)
+class Bind:
+    """The corner the pedal and the look-ahead line both use.
+
+    ``phase`` is ``brake`` only when the stop should be on the card. The
+    target and the decel are filled for the upcoming corner even when the
+    word is not brake yet, so the line can color the distance ahead.
+    """
+
+    phase: str
+    demand: float
+    distance_m: float
+    target_mps: float
+    decel: float = 0.0
+    apex_m: float = 0.0
+
+
+_NONE = Bind("none", 0.0, 0.0, 0.0)
+
+
+def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.0, brake=0.0, closed_dist=None, committed_m=None, accel_g=None) -> Bind:
     """Where peak decel must begin, and the decel the mark should show now.
 
     The word is not 'the average from here is already half the budget'. That
@@ -1051,7 +1287,7 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
     Live yaw is the same rule for a corner that has not been learned yet.
     """
     if speed < 8.0 or length <= 0:
-        return "none", 0.0, 0.0, 0.0
+        return _NONE
     lat_limit = _usable_lat(curve, lat_limit)
     decel = _braking_decel(long_max, share, 0.0 if curve is None else curve.peak_decel)
     step = curve.bin_m if curve is not None else BIN_M
@@ -1061,7 +1297,11 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
     look = 600.0
     lead = speed * REACTION_LEAD_S
     best_slack = None
-    best = ("none", 0.0, 0.0, 0.0)
+    # phase, demand, travelled, target, decel, apex
+    best = ("none", 0.0, 0.0, 0.0, 0.0, 0.0)
+    # Pedal down for a known corner whose point has not arrived.
+    # (ahead, target, decel, apex, demand). The nearest one.
+    early = None
 
     def consider(travelled: float, target: float) -> None:
         nonlocal best_slack, best
@@ -1078,7 +1318,8 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
         if demand < MIN_DECEL and slack < 0.0:
             return
         best_slack = slack
-        best = ("pending", demand, travelled, target)
+        apex_m = (dist + travelled) % length if length > 0 else dist + travelled
+        best = ("pending", demand, travelled, target, decel, apex_m)
 
     learned_corner = False
     if curve is not None:
@@ -1086,6 +1327,11 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             # A wider arc just before a known slower apex is that corner's
             # entry, not a separate stop. Braking it early was the 114 km/h call.
             if _slower_apex_not_yet_due(speed, dist, length, curve, long_max, share, lat_limit, travelled, target):
+                continue
+            # The same stop's radius, measured a few bins before the speed
+            # minimum. The apex row carries that stop's bite. A second call
+            # here used the hardest stop on the lap and moved the point.
+            if _chord_of_stored_apex(curve, dist, length, travelled, target):
                 continue
             learned_corner = True
             consider(travelled, target)
@@ -1117,18 +1363,51 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             held = _braking_decel(long_max, share, apex_decel)
             gap = _stopping_distance(speed, target, held) + lead
             pedal_down = brake >= BRAKE_IN_USE
-            # Close to the apex the bar stays up on this frame alone. Further
-            # out, slowing shrinks the gap and used to clear a stop that had
-            # already started. Only a stop the card has already called is kept,
-            # so a touch of the pedal before the point does not invent one.
-            close = pedal_down and 0.0 <= ahead <= 80.0
+            if speed > target and ahead > 1.0:
+                demand = (speed * speed - target * target) / (2.0 * ahead)
+            else:
+                demand = 0.0
+            # The call is this corner's own bite, times aggression, under the
+            # class cap. A pedal that went down early is not the call: that
+            # is what put BRAKE 115 m out at a 37 m gap. Once the point has
+            # been reached, the trail stays up inside 80 m, and a stop the
+            # card has already committed stays up as the gap shrinks.
             same = (
                 committed_m is not None
                 and length > 100
                 and abs((apex_dist - float(committed_m) + length * 0.5) % length - length * 0.5) < SAME_CORNER_M + 8.0
             )
             held_stop = same and pedal_down and ahead >= 0.0
-            if ahead > gap and not close and not held_stop:
+            # Within a few metres of the bite's gap this is the stop, even
+            # when one sample is still just outside it. Further out, the
+            # pedal is early: 115 m is not a 37 m gap. Near the apex speed
+            # the trail stays up inside 80 m so the release is not dropped.
+            near_point = pedal_down and 0.0 <= ahead <= gap + 8.0
+            # The release stays up through the last 80 m, including once he
+            # is slower than the apex. It does not pull the call out: that
+            # is near_point, which is the bite's gap.
+            near_apex = (
+                pedal_down
+                and 0.0 <= ahead <= 80.0
+                and speed <= target + 12.0
+                and speed >= 8.0
+                and apex_decel >= 13.0
+            )
+            trail = near_point or near_apex
+            if ahead > gap and not held_stop and not trail:
+                # Not the call yet. Keep the corner so the line can color
+                # the distance. A lesser bend must not take its place.
+                slack = gap - ahead
+                if best_slack is None or slack > best_slack:
+                    best_slack = slack
+                    best = ("pending", demand, max(ahead, 0.0), target, held, apex_dist)
+                if (
+                    pedal_down
+                    and speed > target + MIN_GAP_MPS
+                    and 8.0 <= ahead <= 220.0
+                    and (early is None or ahead < early[0])
+                ):
+                    early = (ahead, target, held, apex_dist, demand)
                 continue
             # Inside the stop. Being within 4 m/s of the apex speed, or within
             # 3 m of the apex, used to drop the binding while the pedal was
@@ -1136,17 +1415,13 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             # mark to 0; it does not clear the card.
             if not pedal_down and (speed <= target + MIN_GAP_MPS or ahead < 3.0):
                 continue
-            if speed > target and ahead > 1.0:
-                demand = (speed * speed - target * target) / (2.0 * ahead)
-            else:
-                demand = 0.0
             slack = gap - ahead
-            if (close or held_stop) and slack < 0.0:
+            if (held_stop or trail) and slack < 0.0:
                 slack = 0.0
             if best_slack is not None and slack <= best_slack:
                 continue
             best_slack = slack
-            best = ("pending", demand, max(ahead, 0.0), target)
+            best = ("pending", demand, max(ahead, 0.0), target, held, apex_dist)
     # Yaw is only for a bend the map has not learned. A wide arc he is on
     # must not replace the tight apex still ahead.
     live = None if learned_corner else _yaw_speed(speed, yaw_rate, lat_limit, share)
@@ -1156,12 +1431,150 @@ def _binding(speed, dist, length, curve, lat_limit, share, long_max, yaw_rate=0.
             speed, dist, length, curve, long_max, share, lat_limit, ahead, live,
         ):
             consider(ahead, live)
-    phase, demand, travelled, target = best
+    phase, demand, travelled, target, used_decel, apex_m = best
+    due = phase == "pending" and best_slack is not None and best_slack >= 0.0
+    if due:
+        return Bind("brake", demand, travelled, target, used_decel, apex_m)
+    if early is not None:
+        # Known corner, point still ahead of the bite's gap. With the pedal
+        # up this is only the preview. With the pedal down and speed still
+        # above the apex, it is the stop: the mark is the speed still left,
+        # not a light brake parked for the whole application.
+        ahead, target, held, apex, demand = early
+        if brake >= BRAKE_IN_USE and speed > target + MIN_GAP_MPS:
+            return Bind("brake", demand, ahead, target, held, apex)
+        return Bind("ready", demand, ahead, target, held, apex)
+    # The lap that is still learning the corner has no apex row yet.
+    # A pedal already down for a real stop stays on the card. A wide chord
+    # is not used as the apex speed.
+    started = _learning_stop(
+        speed, dist, length, curve, lat_limit, share, long_max, brake, accel_g, committed_m,
+    )
+    if started is not None:
+        return started
     if phase != "pending":
-        return "none", 0.0, 0.0, 0.0
-    if best_slack is not None and best_slack >= 0.0:
-        return "brake", demand, travelled, target
-    return "none", 0.0, 0.0, 0.0
+        return _NONE
+    return Bind("none", demand, travelled, target, used_decel, apex_m)
+
+
+def _tight_just_driven(curve, dist, length, lat_limit, share, speed):
+    """Slowest tight chord in the last 40 m, if it is still a real stop under him."""
+    if curve is None or length <= 100:
+        return None
+    best = None
+    step = max(curve.bin_m, 1.0)
+    back = 0.0
+    while back <= 40.0:
+        kappa = curve._bin_tight(int(((dist - back) % length) / step))
+        if kappa is not None:
+            hold = _speed_for_kappa(kappa, lat_limit, share)
+            if speed > hold + MIN_GAP_MPS and (best is None or hold < best[0]):
+                best = (hold, back)
+        back += step
+    return best
+
+
+def _learning_stop(speed, dist, length, curve, lat_limit, share, long_max, brake, accel_g, committed_m):
+    """The stop under a pedal, before this lap has stored the apex.
+
+    Returns a bind, or None when this is not a stop he has started.
+    """
+    if curve is None or length <= 100 or speed < 15.0 or brake < 0.20:
+        return None
+    # A map that already has corners places the call from those corners.
+    # This path is only the lap that has not stored one yet. A pedal on a
+    # known straight is not a new stop.
+    if getattr(curve, "apexes", None):
+        return None
+    # Accelerating with a light pedal is not a stop. The first sample of a
+    # real stop can still read flat, so only a clear acceleration is out.
+    if accel_g is not None and accel_g > 0.15 and brake < 0.75:
+        return None
+    decel = _braking_decel(long_max, share, 0.0 if curve is None else getattr(curve, "peak_decel", 0.0) or 0.0)
+    tight = None
+    if curve is not None:
+        for travelled, target in _corner_targets(curve, dist, length, 220.0, lat_limit, share):
+            if speed <= target + MIN_GAP_MPS:
+                # Already at what this chord can hold. A wide line is not the apex.
+                continue
+            demand = (speed * speed - target * target) / (2.0 * max(travelled, 1.0))
+            if demand < MIN_DECEL:
+                continue
+            if tight is None or travelled < tight[0]:
+                tight = (travelled, target, demand)
+        # The apex chord is often just behind the car once he has turned in.
+        # Ahead-only search never sees it, so the stop kept a blank target.
+        behind = _tight_just_driven(curve, dist, length, lat_limit, share, speed)
+        if behind is not None and (tight is None or behind[0] < tight[1]):
+            hold, back = behind
+            travelled = max(8.0, 12.0 - back) if back < 12.0 else 8.0
+            demand = (speed * speed - hold * hold) / (2.0 * travelled)
+            if demand >= MIN_DECEL and speed > hold + MIN_GAP_MPS:
+                tight = (travelled, hold, demand)
+    if tight is not None:
+        travelled, target, demand = tight
+        apex = (dist + travelled) % length
+        return Bind("brake", demand, travelled, target, decel, apex)
+    # The stop he already committed has arrived under the car. Opening a
+    # new one here held BRAKE on the exit. The pedal coming off ends it.
+    if committed_m is not None and length > 100:
+        raw = (float(committed_m) - dist) % length
+        signed = raw if raw <= length * 0.5 else raw - length
+        if not (8.0 <= signed <= 220.0):
+            # The guess has arrived. A light pedal is the release, so the
+            # card can leave the stop. A pedal that is still down stays,
+            # and the mark — not a fixed light brake — decides BRAKE or LIFT.
+            if brake < 0.45:
+                return None
+    ahead = None
+    if committed_m is not None:
+        raw = (float(committed_m) - dist) % length
+        signed = raw if raw <= length * 0.5 else raw - length
+        if 8.0 <= signed <= 220.0:
+            ahead = signed
+    if ahead is None:
+        # Far enough that a hairpin's pedal is up before this guess runs out.
+        # Reaching it early turned the line green while the bar was still BRAKE.
+        ahead = 220.0
+    # No measured apex yet. The card stays on the stop; the speed is not invented.
+    return Bind("brake", decel, ahead, 0.0, decel, (dist + ahead) % length)
+
+
+def look_bind(
+    *,
+    speed_mps: float,
+    dist_m: float,
+    length_m: float,
+    curve: SpeedCurve | None,
+    brake: float,
+    aggression: float,
+    lat_limit_g: float,
+    decel_g: float,
+    yaw_rate: float = 0.0,
+    steer: float = 0.0,
+    lat_g: float = 0.0,
+    slip: float = 0.0,
+    closed_dist: float | None = None,
+    committed_m: float | None = None,
+    accel_g: float | None = None,
+) -> Bind:
+    """Same corner, same apex speed, and same braking strength as the card.
+
+    The line paints from this. It does not keep a second target.
+    """
+    share = max(0.5, min(1.0, aggression))
+    lat_limit = max(0.8, lat_limit_g) * 9.81
+    long_max = max(0.8, decel_g) * share * 9.81
+    loose = slip > REAR_SLIP_SLIDE or yaw_ahead(steer, yaw_rate, speed_mps, lat_g)
+    agree = yaw_agrees(steer, yaw_rate, speed_mps, lat_g) and not loose
+    return _binding(
+        speed_mps, dist_m, length_m, curve, lat_limit, share, long_max,
+        yaw_rate=yaw_rate if agree else 0.0,
+        brake=brake,
+        closed_dist=closed_dist,
+        committed_m=committed_m,
+        accel_g=accel_g,
+    )
 
 
 def _target_speed(curve: SpeedCurve, dist_m: float, curve_speed: float) -> float:
@@ -1297,6 +1710,9 @@ class RearSlide:
         if now_t is not None and self.seen_t is not None and now_t == self.seen_t:
             return self.active
         self.seen_t = now_t
+        # Wheelspin past the line, and opposite lock, are this sample.
+        # The next sample that is back on the tyre clears it, so one spike
+        # cannot stay EASE for the rest of the stop.
         if slip > REAR_SLIP_SLIDE or _opposite_lock(steer, yaw):
             self.since = now_t
             self.active = True
@@ -1512,6 +1928,11 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
             if phase == "lift" and saw_brake:
                 candidate = "LIFT"
             mark = raw.signed
+    elif raw.word == "LIFT" and float(getattr(latch, "_brake_now", 0.0) or 0.0) >= BRAKE_IN_USE:
+        # The mark is still walking down from a throttle word. That walk
+        # left the card blank for the first samples of a stop.
+        candidate = "LIFT"
+        mark = raw.signed if raw.signed < -0.05 else -0.18
     elif raw.word == "EASE" or raw.reason == "slide":
         candidate = "EASE"
     elif raw.reason == "clear" and shown_word in ("FULL", "MORE", "GENTLE", "STEADY"):
@@ -1525,9 +1946,11 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
         # The release cannot be the first word while he is still on the power.
         candidate = shown_word if shown_word in ("FULL", "MORE", "GENTLE", "STEADY") else ""
     if phase == "lift" and candidate == "BRAKE":
-        # Already on the light brake. Do not go back to BRAKE in this stop.
-        candidate = "LIFT"
-        mark = max(mark, -0.40)
+        # The release, after BRAKE has been shown, does not go back to BRAKE.
+        # An early LIFT is not that release: the point can still arrive.
+        if saw_brake or not raw.bound:
+            candidate = "LIFT"
+            mark = max(mark, -0.40)
     # At the apex speed the word is LIFT, even if the trail is still firm.
     # A tenth of a metre per second under the target must not stay BRAKE.
     speed_now = getattr(latch, "_speed", None)
@@ -1600,12 +2023,33 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     # been up long enough to read. Neither one is allowed to flash.
     word_t = getattr(latch, "_sm_word_t", None)
     shown_for = 0.0 if word_t is None else now_t - word_t
+    # A throttle word must not cut BRAKE before it has been readable.
+    if (
+        isinstance(shown, Pedal)
+        and shown.word == "BRAKE"
+        and candidate in ("FULL", "MORE", "GENTLE", "STEADY", "")
+        and shown_for < WORD_HOLD_S
+    ):
+        candidate = "BRAKE"
+        mark = min(mark, -0.42)
     safety_brake = (
         candidate == "BRAKE"
-        and held.bound
+        and raw.bound
         and not saw_brake
         and shown.word != "BRAKE"
     )
+    # Early braking, or a learning stop whose word is LIFT, on an empty card.
+    # Waiting out the dwell left the bar blank while the pedal was down.
+    safety_hold = (
+        candidate == "LIFT"
+        and shown.word == ""
+        and float(getattr(latch, "_brake_now", 0.0) or 0.0) >= BRAKE_IN_USE
+    )
+    # A brake word with no corner behind it. One tight chord used to latch
+    # BRAKE, then the target was wiped to 0 when the chord was no longer a stop.
+    pedal_up = float(getattr(latch, "_brake_now", 0.0) or 0.0) < BRAKE_IN_USE
+    if candidate in ("BRAKE", "LIFT") and not raw.bound and pedal_up:
+        candidate = raw.word if raw.word in ("FULL", "MORE", "GENTLE", "STEADY", "EASE", "") else ""
     safety_slide = candidate == "EASE" and shown.word != "EASE"
     # The apex is the one place the mark may cross zero in one step. The word
     # that is already up still has to have been readable, and the pedal has
@@ -1634,12 +2078,14 @@ def steady_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     if crossing:
         latch._sm_pending = None
         return settle(candidate, mark if mark > 0.05 else raw.signed)
-    if (safety_brake or safety_slide or drop_power or leave_power) and (
+    if (safety_brake or safety_hold or safety_slide or drop_power or leave_power) and (
         not shown.word or _held_long_enough(shown_for)
     ):
         latch._sm_pending = None
         if safety_brake:
             return settle("BRAKE", min(mark, -0.42))
+        if safety_hold:
+            return settle("LIFT", mark if -0.42 < mark <= -0.05 else -0.20)
         if safety_slide:
             return settle("EASE", 0.0)
         if leave_power:
@@ -1684,6 +2130,11 @@ def hold_pedal(latch, now_t: float | None, raw: Pedal) -> Pedal:
     if latch is None or now_t is None:
         return raw
     shown = getattr(latch, "plan_pedal", None)
+    # BRAKE stays readable. A throttle word must not cut it before a third of a second.
+    if isinstance(shown, Pedal) and shown.word in ("BRAKE", "LIFT") and raw.word in ("FULL", "MORE", "GENTLE", "STEADY", ""):
+        word_t = getattr(latch, "_sm_word_t", None)
+        if word_t is not None and now_t - word_t < WORD_HOLD_S:
+            return shown
     # A computed brake replaces a throttle word at once. The warning has to
     # show while his foot is still on the power. Waiting the tenth kept MORE
     # up over a straight that was already too fast.

@@ -257,6 +257,7 @@ def test_the_card_stays_readable_on_every_recording():
             samples, frames = _replay(path, preloaded, live=False)
             spells = []
             previous_brake = None
+            released = False
             for sample, state in zip(samples, frames):
                 if state is None or sample.in_pits:
                     previous_brake = None
@@ -265,9 +266,15 @@ def test_the_card_stays_readable_on_every_recording():
                 if spells and spells[-1][0] == word:
                     spells[-1] = (word, spells[-1][1], sample.t)
                 else:
-                    if spells and spells[-1][0] == "LIFT" and word == "BRAKE":
+                    # LIFT before the first BRAKE is the early pedal. The
+                    # point may still arrive. LIFT after BRAKE must not bounce.
+                    if spells and spells[-1][0] == "LIFT" and word == "BRAKE" and released:
                         raise AssertionError(f"{path.name} went back to BRAKE at {sample.lap_dist_m:.0f}")
                     spells.append((word, sample.t, sample.t))
+                if word == "BRAKE":
+                    released = True
+                elif word in ("", "FULL", "MORE", "GENTLE", "STEADY"):
+                    released = False
                 if state.in_stop and word == "" and sample.brake >= 0.15 and not state.show_pedal:
                     raise AssertionError(f"{path.name} blank during the stop at {sample.lap_dist_m:.0f}")
                 if word == "BRAKE":

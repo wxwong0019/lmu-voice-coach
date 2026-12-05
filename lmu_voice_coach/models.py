@@ -84,6 +84,9 @@ class Sample:
     shown_mark: float | None = None
     # Scoring vehicle class, for example LMGT3. Empty on older files and on rF2.
     vehicle_class: str = ""
+    # Heading from mOri, radians, atan2(forward x, forward z). Empty when the
+    # frame has no orientation. Recorded yaw is a rate and is not this.
+    heading: float | None = None
 
 
 @dataclass(slots=True)
@@ -117,6 +120,10 @@ class Settings:
     wheel_id: str = ""
     wheel_name: str = ""
     wheel_button: int = -1
+    # Look-ahead window, to the right of the pedal bar until he drags it.
+    line_x: int = 680
+    line_y: int = 80
+    line_placed: bool = False
 
     def speak_loss_threshold(self) -> float:
         if self.verbosity == "quiet":
