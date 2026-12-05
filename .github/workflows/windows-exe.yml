@@ -21,7 +21,7 @@ jobs:
       - name: Unit tests
         run: |
           mkdir -p hud-preview
-          HUD_PNG_DIR="$PWD/hud-preview" python -m pytest -q
+          HUD_PNG_DIR="$PWD/hud-preview" python -m pytest -q --ignore=tests/test_live_invariants.py
       - uses: actions/upload-artifact@v4
         with:
           name: hud-preview
@@ -31,6 +31,21 @@ jobs:
           python -m lmu_voice_coach --demo --text-only
           python -m lmu_voice_coach --demo-beginner --text-only
           python -m lmu_voice_coach --replay-dir tests/recordings
+
+  replay-invariants:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Tk and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+          python -m pip install -r requirements-dev.txt
+      - name: Live replay invariants
+        run: python -m pytest -q tests/test_live_invariants.py
 
   windows-exe:
     runs-on: windows-latest

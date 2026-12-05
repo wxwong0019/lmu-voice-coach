@@ -115,7 +115,8 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings()
         demo_settings = Settings(verbosity="chatty")
         if args.demo_beginner:
-            lines = run_text(beginner_samples(), settings)
+            # This command is the lesson. The live default still has voice off.
+            lines = run_text(beginner_samples(), Settings(voice_calls=True, voice_beeps=False))
             _print_lines(lines)
             return 0 if _beginner_ok(lines) else 1
         if args.replay:

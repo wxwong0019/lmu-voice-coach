@@ -409,8 +409,12 @@ def hud_state(
     share = clamp_aggression(aggression)
     # Apexes alone are a known corner. Dropping them made a saved stop list
     # invisible until a curvature bin happened to be filled.
-    learned = curve is not None and (any(curve.observations) or bool(getattr(curve, "apexes", None)))
-    env = curve if learned else None
+    # A curve the car is actually driving is the learning lap, even before
+    # the first chord. A saved empty curve still falls back to the cue list.
+    driven = curve is not None and (
+        curve.seen > 0 or any(curve.observations) or bool(curve.apexes)
+    )
+    env = curve if driven else None
     if env is None and points and length_m > 100:
         env = curve_from_points(points, length_m, max(0.8, lat_limit_g) * 9.81)
     corner = ""
@@ -488,14 +492,25 @@ def hud_state(
             elif brake < 0.08:
                 latch._committed_m = None
         raw = ramp_positive(latch, now_t, raw, lat_g, steer)
-        if brake >= 0.08 and raw.word not in ("BRAKE", "LIFT", "EASE"):
+        if brake >= 0.08 and raw.word not in ("BRAKE", "LIFT", "EASE", "READY"):
             # Not a brake word, and his foot is down. The dwell drops power.
             raw = Pedal(0.0, "", "clear", raw.above, False, raw.distance_m, raw.safe_mps, bound=raw.bound)
-        elif rear_slip > 3.5 and raw.word not in ("BRAKE", "LIFT", "EASE"):
-            # A sliding rear asks for EASE. The dwell shows it once the current word is readable.
-            raw = Pedal(0.0, "EASE", "slide", raw.above, False, raw.distance_m, raw.safe_mps)
         shown = steady_pedal(latch, now_t, raw)
         plan_signed, word, reason = shown.signed, shown.word, shown.reason
+        # The walked mark can cross the BRAKE line one frame before the word.
+        # A BRAKE whose mark is already in the lift band is LIFT.
+        if word == "BRAKE" and plan_signed > -0.42:
+            word = "LIFT"
+            reason = ""
+            # The state machine still says BRAKE. The card says LIFT, so the
+            # readable-word timer has to start now or the next BRAKE is short.
+            if latch is not None and getattr(latch, "_sm_word", None) != "LIFT":
+                latch._sm_word = "LIFT"
+                latch._sm_word_t = now_t
+                latch._sm_phase = "lift"
+        # A loaded tyre, or a one-frame g spike, is not a full brake.
+        if word == "BRAKE" and abs(lat_g) >= 1.32 and -plan_signed >= 0.75:
+            plan_signed = -0.74
         distance = shown.distance_m
         safe = shown.safe_mps
         in_stop = bool(getattr(shown, "bound", False))
@@ -911,6 +926,10 @@ def refresh_cues(session, sample) -> list[CuePoint]:
         )
         session._speed_curve = learn_stops(session._speed_curve, samples)
         session._curve_dirty = True
+        from .racing_line import learn_line
+
+        session._racing_line = learn_line(getattr(session, "_racing_line", None), samples)
+        session._line_dirty = True
         if count - getattr(session, "_hud_count", -1) >= 8 or not getattr(session, "_hud_scanned", False):
             session._hud_count = count
             session._hud_scanned = True
