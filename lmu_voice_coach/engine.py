@@ -629,8 +629,12 @@ class Engine:
             accel_g=accel,
             shown_word=shown_word,
             shown_signed=shown_signed,
+            hold_apex=float(getattr(self, "_line_hold", -1.0) or -1.0),
+            closed_apex=float(getattr(self, "_line_closed", -1.0) or -1.0),
         )
         self._line_nose = nose
+        self._line_hold = float(getattr(view, "hold_apex", -1.0) or -1.0)
+        self._line_closed = float(getattr(view, "closed_apex", -1.0) or -1.0)
         self._line_prev = sample
         return view if isinstance(view, LineView) else LineView()
 
