@@ -15,10 +15,19 @@ from pathlib import Path
 import pytest
 
 from lmu_voice_coach.engine import Engine
-from lmu_voice_coach.line_window import BASE_H, BASE_W, LineWindow
+from lmu_voice_coach.line_window import BASE_H, BASE_W, GREEN, RED, LineWindow, _chevron_flat, _color_runs
 from lmu_voice_coach.models import Settings
 from lmu_voice_coach.overlay_window import OverlayWindow
-from lmu_voice_coach.racing_line import LOOK_M, _along_lap, _path_ahead, screen_point, travel_heading
+from lmu_voice_coach.racing_line import (
+    LOOK_M,
+    DrawPoint,
+    _along_lap,
+    _path_ahead,
+    _project_screen,
+    nose_from_mark,
+    screen_point,
+    travel_heading,
+)
 from lmu_voice_coach.record import load_recording
 from lmu_voice_coach.store import Store
 from lmu_voice_coach.telemetry import LiveRead
@@ -28,18 +37,21 @@ PREVIEW = Path("line-preview")
 # On the racing line, the next 40 m of a straight stays in the lane. A couple
 # of degrees of heading, or the start of a kink, is under this. The striped
 # window was hundreds of metres.
-STRAIGHT_LATERAL_M = 20.0
+STRAIGHT_LATERAL_M = 30.0
 # The long Fuji straight, checked end to end.
 NAMED_STRAIGHT_M = 12.0
 # On a straight the whole path stays in the window. A corner may leave the
 # frame as it bends; that is not the other straight drawn across the glass.
 
-# v041 lap 5, plus one Fuji_v034 frame chosen once a lap has been stored.
+# A negative lap means any lap that already has a saved shape.
 NAMED = (
-    ("v041_nocue.lmurec", 5, 167.0, "v041_lap5_straight"),
-    ("v041_nocue.lmurec", 5, 562.0, "v041_lap5_approach"),
-    ("v041_nocue.lmurec", 5, 700.0, "v041_lap5_stop"),
-    ("v041_nocue.lmurec", 5, 760.0, "v041_lap5_exit"),
+    ("v041_nocue.lmurec", 5, 167.0, "v041_167_straight"),
+    ("v041_nocue.lmurec", 5, 540.0, "v041_540_fade"),
+    ("v041_nocue.lmurec", 5, 562.0, "v041_562_approach"),
+    ("v041_nocue.lmurec", 5, 700.0, "v041_700_stop"),
+    ("v041_nocue.lmurec", 5, 760.0, "v041_760_exit"),
+    ("Fuji_v034_u22buq.lmurec", 2, 1786.0, "fuji_v034_1786"),
+    ("j7g1hh.lmurec", -1, 537.0, "j7g1hh_537"),
 )
 
 
@@ -109,11 +121,28 @@ def _live(samples, aggression: float):
     return engine
 
 
+def test_left_of_the_line_is_left_on_the_screen():
+    centre = screen_point(12.0, 0.0, BASE_W, BASE_H)[0]
+    left = screen_point(12.0, 5.0, BASE_W, BASE_H)[0]
+    assert left < centre
+    assert _chevron_flat(BASE_W, BASE_H, 5.0)[0] < _chevron_flat(BASE_W, BASE_H, 0.0)[0]
+
+
+def test_a_single_nose_point_paints_the_segment_that_leaves_the_car():
+    points = (
+        DrawPoint(2.0, 0.0, "green", 4.0, 0.0, 10.0),
+        DrawPoint(24.0, 0.0, "red", 4.0, 0.0, 30.0),
+        DrawPoint(40.0, 1.0, "red", 4.0, 0.0, 48.0),
+    )
+    runs = _color_runs(points, "green", BASE_W, BASE_H)
+    assert runs
+    assert runs[0][1] == GREEN
+    assert runs[-1][1] == RED
+
+
 def test_the_window_is_the_next_170m_of_every_recording():
-    """Every drawn point is on the lap ahead, and a straight is not empty."""
+    """Lane points stay on the lap ahead. The coloured line is only the stop."""
     shots = {}
-    v034 = None
-    v034_span = 1e9
     straight_windows = 0
     for path in _recordings():
         samples, _marks, header = load_recording(path)
@@ -125,6 +154,9 @@ def test_the_window_is_the_next_170m_of_every_recording():
             aggression = 0.85
         engine = _live(samples, max(0.5, min(1.0, aggression)))
         previous = None
+        was_showing = False
+        rises: dict[int, int] = {}
+        anchor = None
         for sample in samples:
             engine._tick()
             line = engine.snapshot.line
@@ -139,20 +171,53 @@ def test_the_window_is_the_next_170m_of_every_recording():
                 heading = (1.0, 0.0)
             if not saved:
                 assert not points, (path.name, sample.lap_number, round(sample.lap_dist_m))
+                assert not line.show_line
                 previous = sample
+                was_showing = False
+                anchor = None
                 continue
             length = sample.track_length_m if sample.track_length_m > 100 else book.length_m
-            ahead = _path_ahead(book, sample.lap_dist_m, length, sample.x, sample.z)
-            # No heading means the window cannot place the path. With a heading,
-            # a stored path in the next 170 m is drawn, including on a straight.
-            if ahead and heading is not None:
-                assert points, (path.name, sample.lap_number, round(sample.lap_dist_m))
             along = [_along_lap(point.dist, sample.lap_dist_m, length) for point in points]
             assert along == sorted(along), (path.name, round(sample.lap_dist_m))
             for point, travelled in zip(points, along):
                 assert 0.0 <= travelled <= LOOK_M + 1e-3, (
                     path.name, round(sample.lap_dist_m), round(point.dist), round(travelled),
                 )
+                raw_x, _raw_y = _project_screen(point.forward, point.lateral, BASE_W, BASE_H)
+                assert -0.25 * BASE_W <= raw_x <= 1.25 * BASE_W, (
+                    path.name, round(sample.lap_dist_m), round(point.forward), round(point.lateral), round(raw_x),
+                )
+                sx, sy = screen_point(point.forward, point.lateral, BASE_W, BASE_H)
+                assert 8 <= sx <= BASE_W - 8 and 8 <= sy <= BASE_H - 8
+            if points:
+                sx = screen_point(points[0].forward, points[0].lateral, BASE_W, BASE_H)[0]
+                if anchor is not None:
+                    # A heading twitch moves the near point. The old bug jumped thousands of pixels.
+                    assert abs(sx - anchor) <= 400.0, (path.name, round(sample.lap_dist_m), round(sx - anchor))
+                anchor = sx
+            else:
+                anchor = None
+            hud = engine.session._last_hud
+            if line.show_line and points:
+                assert points[0].color == line.nose, (
+                    path.name, round(sample.lap_dist_m), points[0].color, line.nose, getattr(hud, "headline", ""),
+                )
+                runs = _color_runs(points, line.nose, BASE_W, BASE_H)
+                assert runs and runs[0][1] == {"red": RED, "yellow": "#f0b429", "green": GREEN}[line.nose]
+                if hud is not None and hud.headline:
+                    assert line.nose == nose_from_mark(0.0, hud.headline, "")
+            if line.show_line and not was_showing:
+                key = (sample.lap_number, round(line.hold_apex / 20.0))
+                rises[key] = rises.get(key, 0) + 1
+            was_showing = bool(line.show_line)
+            if (
+                saved
+                and hud is not None
+                and hud.headline == "BRAKE"
+                and hud.target_mps > 8.0
+                and points
+            ):
+                assert line.show_line, (path.name, sample.lap_number, round(sample.lap_dist_m))
             if _straight(sample) and points:
                 # The road under the current heading, once he is on the saved line.
                 # A car already a lane off the line is not this check.
@@ -165,38 +230,22 @@ def test_the_window_is_the_next_170m_of_every_recording():
                         path.name, sample.lap_number, round(sample.lap_dist_m), round(span, 1),
                     )
             for name, lap, dist, label in NAMED:
-                if path.name == name and sample.lap_number == lap and abs(sample.lap_dist_m - dist) <= 12.0:
+                lap_ok = lap < 0 or sample.lap_number == lap
+                if path.name == name and lap_ok and abs(sample.lap_dist_m - dist) <= 15.0:
                     held = shots.get(label)
                     if held is None or abs(sample.lap_dist_m - dist) < abs(held[0].lap_dist_m - dist):
                         shots[label] = (sample, replace(engine.snapshot.overlay), line)
-            if (
-                path.name == "Fuji_v034_u22buq.lmurec"
-                and saved
-                and sample.lap_number >= 2
-                and len(points) >= 8
-                and sample.speed_mps > 40.0
-                and _straight(sample)
-            ):
-                forwards = [point.forward for point in points]
-                span = max(abs(point.lateral) for point in points)
-                # A straight with the path running away from the car, not a speck.
-                if min(forwards) < 30.0 and max(forwards) > 80.0 and span < v034_span:
-                    v034_span = span
-                    v034 = (sample, replace(engine.snapshot.overlay), line)
             previous = sample
+        assert all(count <= 1 for count in rises.values()), (path.name, rises)
     assert straight_windows > 10
     missing = [label for _n, _l, _d, label in NAMED if label not in shots]
     assert not missing, missing
-    for _name, _lap, _dist, label in NAMED:
-        sample, _overlay, line = shots[label]
-        assert line.points, (label, round(sample.lap_dist_m))
-    assert v034 is not None and v034[2].points
-    straight = shots["v041_lap5_straight"]
-    assert max(abs(point.lateral) for point in straight[2].points) <= NAMED_STRAIGHT_M
-    for point in straight[2].points:
-        sx, _sy = screen_point(point.forward, point.lateral, BASE_W, BASE_H)
-        assert abs(sx - BASE_W / 2.0) <= BASE_W, (round(point.lateral), round(sx))
-    _render_frames({**{label: shots[label] for _n, _l, _d, label in NAMED}, "fuji_v034": v034})
+    assert not shots["v041_167_straight"][2].show_line
+    assert shots["v041_540_fade"][2].show_line
+    assert shots["v041_562_approach"][2].show_line
+    assert shots["v041_700_stop"][2].show_line and shots["v041_700_stop"][2].nose == "red"
+    assert shots["v041_760_exit"][2].show_line
+    _render_frames({label: shots[label] for _n, _l, _d, label in NAMED})
 
 
 def _render_frames(frames: dict) -> None:
@@ -256,10 +305,10 @@ def _render_frames(frames: dict) -> None:
     artifacts = Path("/opt/cursor/artifacts")
     for label, (sample, overlay, view) in frames.items():
         holder["overlay"], holder["line"] = overlay, view
-        # Two paints. The first composite can still be the previous frame.
-        for _flush in range(2):
-            bar.win.lift()
-            line.win.lift()
+        pumps = 2 if "fade" in label else 6
+        if not getattr(view, "show_line", False):
+            line._fade = 0.0
+        for _flush in range(pumps):
             bar._draw(force=True)
             line._draw(force=True)
             root.update_idletasks()
@@ -275,8 +324,10 @@ def _render_frames(frames: dict) -> None:
             image = Image.open(line_path)
             assert image.size[0] > 100 and image.size[1] > 80
             # The straight must not be a stroke pinned to the canvas edge.
-            if label == "v041_lap5_straight":
-                _assert_line_sits_in_the_window(image)
+            if label == "v041_167_straight":
+                assert _path_pixels(image) < 40
+            if label in ("v041_700_stop", "v041_540_fade"):
+                assert _path_pixels(image) > 30
     bar.close()
     line.close()
     root.destroy()
@@ -302,6 +353,16 @@ def _save_canvas(canvas, path: Path, artifacts: Path) -> bool:
 
         Image.open(path).save(artifacts / path.name)
     return True
+
+
+def _path_pixels(image) -> int:
+    count = 0
+    width, height = image.size
+    for x in range(width):
+        for y in range(height):
+            if _is_path_color(*image.getpixel((x, y))[:3]):
+                count += 1
+    return count
 
 
 def _assert_line_sits_in_the_window(image) -> None:

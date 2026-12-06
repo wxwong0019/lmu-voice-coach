@@ -49,6 +49,8 @@ class LineWindow:
         self._strokes: list[int] = []
         self._chevron: int | None = None
         self._adjust_box: int | None = None
+        # 0 hidden, 1 solid. One step per tick, so the line does not pop.
+        self._fade = 0.0
 
     def set_visible(self, visible: bool) -> None:
         if not visible:
@@ -78,6 +80,7 @@ class LineWindow:
             self.canvas = None
             self._bg = self._lane = self._chevron = self._adjust_box = None
             self._strokes = []
+            self._fade = 0.0
 
     def _ensure(self) -> None:
         if self.win is not None:
@@ -137,11 +140,16 @@ class LineWindow:
         points = getattr(frame, "points", ()) or ()
         nose = getattr(frame, "nose", "") or ""
         off = bool(getattr(frame, "off", False))
+        show_line = bool(getattr(frame, "show_line", False))
+        car_lateral = float(getattr(frame, "car_lateral", 0.0) or 0.0)
         sig = (
             nose,
             off,
+            show_line,
+            round(car_lateral, 1),
             round(scale, 2),
             self._adjust,
+            round(self._fade, 2),
             tuple((round(point.forward, 0), round(point.lateral, 1), point.color) for point in points[::2]),
         )
         if not force and sig == self._sig and (width, height) == self._box:
@@ -149,9 +157,9 @@ class LineWindow:
         self._sig = sig
         self._box = (width, height)
         self.canvas.configure(width=width, height=height)
-        self._render(points, nose, off, width, height)
+        self._render(points, nose, off, show_line, car_lateral, width, height)
 
-    def _render(self, points, nose: str, off: bool, width: int, height: int) -> None:
+    def _render(self, points, nose: str, off: bool, show_line: bool, car_lateral: float, width: int, height: int) -> None:
         assert self.canvas is not None
         canvas = self.canvas
         margin = 8
@@ -161,11 +169,11 @@ class LineWindow:
         else:
             canvas.coords(self._bg, *box)
         self._update_lane(points, width, height)
-        self._update_strokes(points, nose, width, height)
-        # One chevron at the live car. Pedals do not color it. When he is
-        # outside the lane the ribbon is no longer under this point.
+        # A short ramp. One tick does not go from hidden to solid.
+        self._fade = min(1.0, self._fade + 0.34) if show_line else max(0.0, self._fade - 0.34)
+        self._update_strokes(points, nose, width, height, self._fade)
         del off
-        self._update_chevron(width, height)
+        self._update_chevron(width, height, car_lateral)
         if self._adjust:
             if self._adjust_box is None:
                 self._adjust_box = canvas.create_rectangle(*box, outline="#f0b429", width=2, tags="adjust")
@@ -197,23 +205,24 @@ class LineWindow:
             self.canvas.coords(self._lane, *flat)
             self.canvas.itemconfigure(self._lane, state="normal")
 
-    def _update_strokes(self, points, nose: str, width: int, height: int) -> None:
+    def _update_strokes(self, points, nose: str, width: int, height: int, fade: float) -> None:
         assert self.canvas is not None
-        runs = _color_runs(points, nose, width, height)
+        runs = _color_runs(points, nose, width, height) if fade > 0.02 else []
+        stipple = "" if fade >= 0.85 else "gray50" if fade >= 0.45 else "gray25"
         for index, (run, color) in enumerate(runs):
             flat = [coord for pair in run for coord in pair]
             if index < len(self._strokes):
                 item = self._strokes[index]
                 self.canvas.coords(item, *flat)
-                self.canvas.itemconfigure(item, fill=color, state="normal")
+                self.canvas.itemconfigure(item, fill=color, stipple=stipple, state="normal")
             else:
-                self._strokes.append(_stroke(self.canvas, run, color))
+                self._strokes.append(_stroke(self.canvas, run, color, stipple))
         for item in self._strokes[len(runs):]:
             self.canvas.itemconfigure(item, state="hidden")
 
-    def _update_chevron(self, width: int, height: int) -> None:
+    def _update_chevron(self, width: int, height: int, lateral: float) -> None:
         assert self.canvas is not None
-        flat = _chevron_flat(width, height)
+        flat = _chevron_flat(width, height, lateral)
         if self._chevron is None:
             self._chevron = self.canvas.create_polygon(*flat, fill=CHEVRON, outline="", tags="chevron")
         else:
@@ -285,40 +294,54 @@ def _lane_flat(points, width: int, height: int) -> list[float]:
     """The lane polygon, in the same path order as the saved line."""
     if len(points) < 2:
         return []
+    horizon = _horizon(points)
     left = []
     right = []
     for point in points:
         half = point.half_width if point.half_width > 0.5 else 7.0
         centre = point.centre
-        lx, ly = screen_point(point.forward, point.lateral + centre + half, width, height)
-        rx, ry = screen_point(point.forward, point.lateral + centre - half, width, height)
+        lx, ly = screen_point(point.forward, point.lateral + centre + half, width, height, horizon)
+        rx, ry = screen_point(point.forward, point.lateral + centre - half, width, height, horizon)
         left.append((lx, ly))
         right.append((rx, ry))
     return [coord for pair in left + right[::-1] for coord in pair]
 
 
 def _color_runs(points, nose: str, width: int, height: int) -> list[tuple[list[tuple[float, float]], str]]:
-    """One stroke per run of the same section color, so the boundary does not shimmer."""
-    runs: list[tuple[list[tuple[float, float]], str]] = []
-    run: list[tuple[float, float]] = []
-    run_color = ""
+    """One stroke per same-colour run. Each segment uses its start point's colour.
+
+    A nose that is only the first point still paints the segment that leaves
+    the car. Dropping that point used to hand the stroke to the next colour.
+    """
+    if not points:
+        return []
+    horizon = _horizon(points)
+    spots = []
     for point in points:
-        sx, sy = screen_point(point.forward, point.lateral, width, height)
-        color = _COLOR.get(point.color, GREEN)
-        if run and color != run_color:
-            if len(run) >= 2:
-                runs.append((run, run_color))
-            run = [run[-1], (sx, sy)]
+        sx, sy = screen_point(point.forward, point.lateral, width, height, horizon)
+        spots.append((sx, sy, _COLOR.get(point.color, _COLOR.get(nose, GREEN))))
+    if len(spots) == 1:
+        sx, sy, color = spots[0]
+        return [([(sx, sy), (sx, sy - 4.0)], color)]
+    runs: list[tuple[list[tuple[float, float]], str]] = []
+    for index in range(len(spots) - 1):
+        sx, sy, color = spots[index]
+        nx, ny, _next = spots[index + 1]
+        if runs and runs[-1][1] == color:
+            runs[-1][0].append((nx, ny))
         else:
-            run.append((sx, sy))
-        run_color = color
-    if len(run) >= 2:
-        runs.append((run, run_color or _COLOR.get(nose, GREEN)))
+            runs.append(([(sx, sy), (nx, ny)], color))
     return runs
 
 
-def _chevron_flat(width: int, height: int) -> list[float]:
-    cx, cy = screen_point(0.6, 0.0, width, height)
+def _horizon(points) -> float:
+    far = max((point.forward for point in points), default=170.0)
+    return max(100.0, min(170.0, far))
+
+
+def _chevron_flat(width: int, height: int, lateral: float = 0.0) -> list[float]:
+    """The car. ``lateral`` is metres left of the saved line."""
+    cx, cy = screen_point(2.0, lateral, width, height)
     span = 11
     return [
         cx, cy - span,
@@ -328,8 +351,8 @@ def _chevron_flat(width: int, height: int) -> list[float]:
     ]
 
 
-def _stroke(canvas: tk.Canvas, run: list[tuple[float, float]], color: str) -> int:
+def _stroke(canvas: tk.Canvas, run: list[tuple[float, float]], color: str, stipple: str = "") -> int:
     flat = [coord for pair in run for coord in pair]
     if len(flat) < 4:
         flat = flat + flat[-2:]
-    return canvas.create_line(*flat, fill=color, width=3, smooth=True, tags="stroke")
+    return canvas.create_line(*flat, fill=color, width=3, smooth=True, stipple=stipple, tags="stroke")
