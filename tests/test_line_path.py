@@ -6,6 +6,7 @@ word is not decided here.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import tempfile
 from dataclasses import replace
@@ -265,22 +266,26 @@ def _render_frames(frames: dict) -> None:
             root.update()
         # The canvas, not a screen grab: the compositor can still be showing
         # the previous frame when the window is translucent.
-        _save_canvas(bar.canvas, PREVIEW / f"{label}_bar.png", artifacts)
-        _save_canvas(line.canvas, PREVIEW / f"{label}_line.png", artifacts)
-        image_path = PREVIEW / f"{label}_line.png"
-        from PIL import Image
+        line_path = PREVIEW / f"{label}_line.png"
+        wrote = _save_canvas(bar.canvas, PREVIEW / f"{label}_bar.png", artifacts)
+        wrote = _save_canvas(line.canvas, line_path, artifacts) and wrote
+        if wrote:
+            from PIL import Image
 
-        image = Image.open(image_path)
-        assert image.size[0] > 100 and image.size[1] > 80
-        # The straight must not be a stroke pinned to the canvas edge.
-        if label == "v041_lap5_straight":
-            _assert_line_sits_in_the_window(image)
+            image = Image.open(line_path)
+            assert image.size[0] > 100 and image.size[1] > 80
+            # The straight must not be a stroke pinned to the canvas edge.
+            if label == "v041_lap5_straight":
+                _assert_line_sits_in_the_window(image)
     bar.close()
     line.close()
     root.destroy()
 
 
-def _save_canvas(canvas, path: Path, artifacts: Path) -> None:
+def _save_canvas(canvas, path: Path, artifacts: Path) -> bool:
+    """Write a PNG of the canvas. The Windows build has no Ghostscript."""
+    if shutil.which("gs") is None:
+        return False
     postscript = path.with_suffix(".ps")
     canvas.postscript(file=str(postscript), colormode="color")
     subprocess.run(
@@ -296,6 +301,7 @@ def _save_canvas(canvas, path: Path, artifacts: Path) -> None:
         from PIL import Image
 
         Image.open(path).save(artifacts / path.name)
+    return True
 
 
 def _assert_line_sits_in_the_window(image) -> None:
