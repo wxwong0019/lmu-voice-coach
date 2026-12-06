@@ -16,16 +16,22 @@ jobs:
       - name: Install Tk and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk
+          sudo apt-get install -y python3-tk xvfb ghostscript
           python -m pip install -r requirements-dev.txt
       - name: Unit tests
         run: |
-          mkdir -p hud-preview
-          HUD_PNG_DIR="$PWD/hud-preview" python -m pytest -q --ignore=tests/test_live_invariants.py
+          mkdir -p hud-preview line-preview
+          HUD_PNG_DIR="$PWD/hud-preview" xvfb-run -a python -m pytest -q --ignore=tests/test_live_invariants.py
       - uses: actions/upload-artifact@v4
         with:
           name: hud-preview
           path: hud-preview/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: line-preview
+          path: line-preview/
+          if-no-files-found: ignore
       - name: Replay demo
         run: |
           python -m lmu_voice_coach --demo --text-only

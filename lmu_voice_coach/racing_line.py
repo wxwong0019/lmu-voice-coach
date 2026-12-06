@@ -408,6 +408,8 @@ class DrawPoint:
     half_width: float
     # Lateral of the lane centre, in the same frame as ``lateral``.
     centre: float
+    # Lap distance of the saved point. The window is the next LOOK_M of this.
+    dist: float = 0.0
 
 
 def nose_from_mark(signed: float, word: str, previous: str) -> str:
@@ -471,6 +473,49 @@ def required_ratio(speed: float, target: float, remaining: float, decel: float) 
     return a_req / decel
 
 
+def _along_lap(dist: float, origin: float, length: float) -> float:
+    """Metres from the car to this lap distance, wrapping once at the start line."""
+    delta = float(dist) - float(origin)
+    if length > 100.0:
+        return delta % length
+    return delta
+
+
+def _path_ahead(book: LineBook, dist_m: float, length_m: float, x: float | None = None, z: float | None = None) -> list[LinePoint]:
+    """The next LOOK_M of the saved line, in the order the car will drive it.
+
+    Membership is lap distance, not a slab in front of the bumper. A parallel
+    straight on the other side of the circuit can sit in that slab and is not
+    this path. The order is along the lap, not the projected forward, so the
+    stroke does not jump across the window.
+    """
+    length = length_m if length_m > 100.0 else book.length_m
+    chosen: list[tuple[float, LinePoint]] = []
+    for point in stitched_points(book):
+        along = _along_lap(point.dist, dist_m, length)
+        if 0.0 <= along <= LOOK_M:
+            chosen.append((along, point))
+    chosen.sort(key=lambda item: item[0])
+    # Lap distance can label a point that is not on the continuation, where
+    # two passes were blended across a gap. A point farther from the car than
+    # the lap distance, or a step that leaps across the circuit, is not this
+    # path. The stroke stops there instead of crossing the window.
+    kept: list[tuple[float, LinePoint]] = []
+    for along, point in chosen:
+        if x is not None and z is not None:
+            world = math.hypot(point.x - x, point.z - z)
+            if world > along + 30.0:
+                continue
+        if kept:
+            previous_along, previous = kept[-1]
+            step = math.hypot(point.x - previous.x, point.z - previous.z)
+            along_step = max(0.0, along - previous_along)
+            if step > max(25.0, along_step * 3.0):
+                break
+        kept.append((along, point))
+    return [point for _along, point in kept]
+
+
 def lookahead_points(
     book: LineBook | None,
     *,
@@ -480,55 +525,56 @@ def lookahead_points(
     speed: float,
     bind: Bind | None,
     previous: str = "",
+    dist_m: float = 0.0,
+    length_m: float = 0.0,
 ) -> tuple[list[DrawPoint], str]:
     """Path ahead of the car, colored by the live braking distance.
 
-    The apex is ``bind``. Past that apex the points are green: the exit is
-    not colored for a distance that has just hit zero. The nose color is the
-    first point, with hysteresis.
+    The apex is ``bind``, the same corner the bar is using. With no stop
+    bound the path is still drawn, in green, so a straight is not an empty
+    window. An empty book (the learning lap) draws nothing. Past the apex
+    the points are green: the exit is not colored for a distance that has
+    just hit zero.
     """
-    if book is None or heading is None or bind is None or bind.decel < 0.5:
-        # No stop in front of the car. Holding the old red painted the rest
-        # of the lap. Green is the release; one sample of noise is the
-        # hysteresis on a real ratio, not a color with nothing behind it.
+    if book is None or heading is None or not book.turns:
         return [], "green"
-    # The stop is real and the apex speed is not measured yet. The whole
-    # path ahead is red, matching the bar. A wide-line speed is not invented.
-    unknown = bind.target_mps <= 1.0
-    if unknown and bind.phase != "brake":
-        return [], previous if previous in ("red", "yellow", "green") else "green"
+    path = _path_ahead(book, dist_m, length_m, x, z)
+    if not path:
+        return [], "green"
+    # A stop the bar can color: a measured apex, or a learning stop whose
+    # phase is already brake. Anything else is the straight, drawn green.
+    coloring = bind is not None and bind.decel >= 0.5 and (bind.target_mps > 1.0 or bind.phase == "brake")
+    unknown = bool(coloring and bind is not None and bind.target_mps <= 1.0 and bind.phase == "brake")
     origin = (x, z)
     drawn: list[DrawPoint] = []
-    for point in stitched_points(book):
+    for point in path:
         forward, lateral = project_point(point.x, point.z, origin, heading)
-        if forward < -4.0 or forward > LOOK_M:
-            continue
         # Lane centre is the driven point shifted by the path-lateral back
         # toward the centre line. Half width is the nearest edge. The far
         # curb is not in the telemetry, so the other side is the same
         # distance and is only an approximate lane, not a curb.
         half = abs(point.edge) if abs(point.edge) > 0.5 else 0.0
         centre = -point.lat
-        remaining = bind.distance_m - forward
-        if unknown:
-            # No apex speed yet. Red until this stop is over. Do not invent one.
-            ratio = 1.0
-        elif remaining < 2.0:
-            # At the apex the target has to become the next corner. Until
-            # this frame's bind switches, the exit stays green.
+        if not coloring or bind is None:
             ratio = 0.0
         else:
-            ratio = required_ratio(speed, bind.target_mps, remaining, bind.decel)
-        drawn.append(DrawPoint(forward, lateral, section_color(ratio), half, centre))
-    drawn.sort(key=lambda item: item.forward)
-    if not drawn:
-        if unknown:
-            return [], "red"
-        return [], previous if previous in ("red", "yellow", "green") else "green"
+            remaining = bind.distance_m - forward
+            if unknown:
+                # No apex speed yet. Red until this stop is over. Do not invent one.
+                ratio = 1.0
+            elif remaining < 2.0:
+                # At the apex the target has to become the next corner. Until
+                # this frame's bind switches, the exit stays green.
+                ratio = 0.0
+            else:
+                ratio = required_ratio(speed, bind.target_mps, remaining, bind.decel)
+        drawn.append(DrawPoint(forward, lateral, section_color(ratio), half, centre, point.dist))
     if unknown:
         nose_ratio = 1.0
-    else:
+    elif coloring and bind is not None:
         nose_ratio = required_ratio(speed, bind.target_mps, max(bind.distance_m, 0.0), bind.decel)
+    else:
+        return drawn, "green"
     # The nose is the car, not the first stored point a few metres ahead.
     color = nose_color(nose_ratio, previous if previous in ("red", "yellow", "green") else "")
     return drawn, color
@@ -579,17 +625,19 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
     ):
         # The card has already decided this bend is holdable. The line follows.
         bind = Bind("none", 0.0, 0.0, 0.0)
-    # A learning stop has no apex speed yet. The sections still follow the
-    # stop. The color at the car is the bar's mark, applied below.
-    use = bind if bind.target_mps > 1.0 or bind.phase == "brake" else None
+    # A straight still draws the saved path, in green. A learning stop with
+    # no apex speed stays red for the sections. The color at the car is the
+    # bar's mark, applied below.
     points, ratio_nose = lookahead_points(
         book,
         x=sample.x,
         z=sample.z,
         heading=heading,
         speed=sample.speed_mps,
-        bind=use,
+        bind=bind,
         previous=previous_color,
+        dist_m=sample.lap_dist_m,
+        length_m=sample.track_length_m,
     )
     if shown_word is None:
         # No card this frame. The sections' own nose is only a fallback.
@@ -601,7 +649,7 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
     bumped = []
     for point in points:
         if point.forward < 6.0:
-            point = DrawPoint(point.forward, point.lateral, nose, point.half_width, point.centre)
+            point = DrawPoint(point.forward, point.lateral, nose, point.half_width, point.centre, point.dist)
         bumped.append(point)
     off = chevron_off(sample.lateral_m, sample.track_edge_m)
     return LineView(tuple(bumped), nose, off), nose
