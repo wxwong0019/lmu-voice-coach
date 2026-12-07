@@ -148,3 +148,207 @@ def test_live_replay_never_speaks(path):
 def test_offs_stalls_and_slow_laps_are_not_saved(path):
     report = _report(path)
     assert not report.saved_offs, "; ".join(report.saved_offs[:8])
+
+
+def _pairs(flat):
+    return list(zip(flat[0::2], flat[1::2]))
+
+
+def _runs_along_the_edge(flat, width, height) -> bool:
+    """A stretch of the border made of clamped samples.
+
+    One clip is two intersections. A cluster of a pixel at the exit is that
+    intersection. The old clamp pinned every outside sample to the 8 px
+    inset, so the bend ran along the inset for a visible distance.
+    """
+    points = _pairs(flat)
+    if len(points) < 3:
+        return False
+    lines = (
+        [(0.0, 8.0, float(width) - 8.0, float(width)), 0],
+        [(0.0, 8.0, float(height) - 8.0, float(height)), 1],
+    )
+    for values, axis in lines:
+        for line in values:
+            run: list[float] = []
+
+            def flush() -> bool:
+                # A clip is two intersections, sometimes three where it turns a
+                # corner. The clamp laid a whole bend along the inset.
+                if len(run) >= 4 and max(run) - min(run) > 36.0:
+                    return True
+                run.clear()
+                return False
+
+            for point in points:
+                if abs(point[axis] - line) <= 0.05:
+                    run.append(point[1 - axis])
+                    continue
+                if flush():
+                    return True
+            if flush():
+                return True
+    return False
+
+
+def _stripe(flat, width, closed: bool) -> bool:
+    """A horizontal span across the glass. The bumper mouth is much shorter."""
+    points = _pairs(flat)
+    if len(points) < 2:
+        return False
+    if closed:
+        points = points + [points[0]]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if abs(y1 - y0) <= 2.0 and abs(x1 - x0) >= 0.62 * width:
+            return True
+    return False
+
+
+def _mouth(flat, width, height, bumper_y):
+    """The road's near edge, the wide side level with the arrow.
+
+    An edge that reaches the canvas border is a clip, not the bumper. The
+    old lane's near edge was the whole glass; this one is a road's width.
+    """
+    points = _pairs(flat)
+    if len(points) < 2:
+        return None
+    ring = points + [points[0]]
+    best = None
+    for (x0, y0), (x1, y1) in zip(ring, ring[1:]):
+        if abs(y1 - y0) > 6.0:
+            continue
+        mean_y = (y0 + y1) * 0.5
+        if abs(mean_y - bumper_y) > 24.0:
+            continue
+        if min(y0, y1) <= 12.0 or max(y0, y1) >= height - 12.0:
+            continue
+        if min(x0, x1) <= 0.5 or max(x0, x1) >= width - 0.5:
+            continue
+        length = abs(x1 - x0)
+        if best is None or length > best[0]:
+            best = (length, min(x0, x1), max(x0, x1))
+    return best
+
+
+def _visible_flat(canvas, item):
+    if item is None:
+        return None
+    try:
+        if canvas.itemcget(item, "state") == "hidden":
+            return None
+    except Exception:
+        return None
+    flat = canvas.coords(item)
+    if len(flat) < 4:
+        return None
+    return flat
+
+
+def test_the_line_stays_inside_the_glass_and_past_the_apex():
+    """Real Tk window, live replay, empty store, every recording.
+
+    These are the glass bugs: vertices pinned to the border, the arrow cut
+    off, horizontal stripes, a bumper mouth the width of the window, and the
+    coloured line dropping on the apex when no saved turn matches it.
+    """
+    tk = pytest.importorskip("tkinter")
+    from lmu_voice_coach.engine import Engine
+    from lmu_voice_coach.line_window import BASE_H, BASE_W, LineWindow
+    from lmu_voice_coach.racing_line import _along_lap
+    from lmu_voice_coach.store import Store
+    from tests.live_replay import _Silent, _Source, recording_paths
+
+    import tempfile
+
+    from lmu_voice_coach.record import load_recording
+
+    root = tk.Tk()
+    root.withdraw()
+    settings = Settings(overlay_enabled=True, overlay_opacity=1.0, overlay_scale=1.0, line_placed=True, record_session=False)
+    settings.line_x, settings.line_y = 40, 40
+    holder = {"line": None}
+    window = LineWindow(
+        root,
+        get_settings=lambda: settings,
+        get_frame=lambda: holder["line"],
+        get_adjust=lambda: False,
+        on_move=lambda _x, _y: None,
+    )
+    holder["line"] = None
+    # A frame object is required before the first draw. The loop replaces it.
+    from lmu_voice_coach.racing_line import LineView
+
+    holder["line"] = LineView()
+    window.set_visible(True)
+    window._cancel()
+    root.update()
+    try:
+        for path in recording_paths():
+            samples, _marks, header = load_recording(path)
+            if not samples:
+                continue
+            try:
+                aggression = float(header.get("aggression") or header.get("agg") or Settings().aggression)
+            except (TypeError, ValueError):
+                aggression = Settings().aggression
+            aggression = max(0.5, min(1.0, aggression))
+            store = Store(Path(tempfile.mkdtemp()))
+            engine = Engine(
+                store,
+                Settings(aggression=aggression, overlay_enabled=True, record_session=False),
+                _Silent(),
+            )
+            engine.source = _Source(samples)
+            engine._loaded_key = store.key(samples[0].track, samples[0].car)
+            showing = False
+            held = -1.0
+            for sample in samples:
+                engine._tick()
+                line = engine.snapshot.line
+                assert line is not None
+                holder["line"] = line
+                window._draw(force=True)
+                canvas = window.canvas
+                assert canvas is not None
+                width, height = BASE_W, BASE_H
+                where = (path.name, sample.lap_number, round(sample.lap_dist_m))
+                chevron = _visible_flat(canvas, window._chevron)
+                assert chevron is not None, where
+                xs = chevron[0::2]
+                ys = chevron[1::2]
+                assert min(xs) >= 1.0 and max(xs) <= width - 1.0, (where, min(xs), max(xs))
+                assert min(ys) >= 1.0 and max(ys) <= height - 1.0, (where, min(ys), max(ys))
+                lane = _visible_flat(canvas, window._lane)
+                if lane is not None:
+                    assert not _runs_along_the_edge(lane, width, height), where
+                    assert not _stripe(lane, width, closed=True), where
+                    assert all(-0.5 <= x <= width + 0.5 and -0.5 <= y <= height + 0.5 for x, y in _pairs(lane)), where
+                    bumper_y = sum(ys) / len(ys)
+                    mouth = _mouth(lane, width, height, bumper_y)
+                    if mouth is not None and abs(line.car_lateral) < 3.0:
+                        length, left, right = mouth
+                        assert 0.18 * width <= length <= 0.55 * width, (where, round(length, 1), round(line.car_lateral, 2))
+                        edge = abs(sample.track_edge_m)
+                        on_track = edge < 0.5 or abs(sample.lateral_m) <= edge
+                        if on_track and abs(line.car_lateral) <= 2.0:
+                            center = sum(xs) / len(xs)
+                            assert left + 2.0 < center < right - 2.0, (where, round(center, 1), round(left, 1), round(right, 1))
+                for item in window._strokes:
+                    stroke = _visible_flat(canvas, item)
+                    if stroke is None:
+                        continue
+                    assert not _runs_along_the_edge(stroke, width, height), where
+                    assert not _stripe(stroke, width, closed=False), where
+                    assert all(-0.5 <= x <= width + 0.5 and -0.5 <= y <= height + 0.5 for x, y in _pairs(stroke)), where
+                length_m = sample.track_length_m
+                if showing and not line.show_line and held >= 0.0 and length_m > 100.0:
+                    passed = _along_lap(sample.lap_dist_m, held, length_m)
+                    assert 40.0 <= passed < length_m * 0.5, (
+                        where, round(held, 1), round(passed, 1),
+                    )
+                showing = bool(line.show_line)
+                held = float(line.hold_apex)
+    finally:
+        window.close()
+        root.destroy()
