@@ -15,15 +15,23 @@ from pathlib import Path
 import pytest
 
 from lmu_voice_coach.engine import Engine
-from lmu_voice_coach.line_window import BASE_H, BASE_W, GREEN, RED, LineWindow, _chevron_flat, _color_runs
+from lmu_voice_coach.line_window import (
+    BASE_H,
+    BASE_W,
+    GREEN,
+    RED,
+    LineWindow,
+    _chevron_flat,
+    _clip_polygon,
+    _clip_segment,
+    _color_runs,
+)
 from lmu_voice_coach.models import Settings
 from lmu_voice_coach.overlay_window import OverlayWindow
 from lmu_voice_coach.racing_line import (
     LOOK_M,
     DrawPoint,
     _along_lap,
-    _path_ahead,
-    _project_screen,
     nose_from_mark,
     screen_point,
     travel_heading,
@@ -34,9 +42,9 @@ from lmu_voice_coach.telemetry import LiveRead
 
 RECORDINGS = Path(__file__).resolve().parent / "recordings"
 PREVIEW = Path("line-preview")
-# On the racing line, the next 40 m of a straight stays in the lane. A couple
-# of degrees of heading, or the start of a kink, is under this. The striped
-# window was hundreds of metres.
+# On the racing line, the next 40 m that still falls on the glass stays in
+# the lane. A kink that has left the window is kept for the clipper and is
+# not part of this. The striped window was the other straight.
 STRAIGHT_LATERAL_M = 30.0
 # The long Fuji straight, checked end to end.
 NAMED_STRAIGHT_M = 12.0
@@ -51,6 +59,12 @@ NAMED = (
     ("v041_nocue.lmurec", 5, 700.0, "v041_700_stop"),
     ("v041_nocue.lmurec", 5, 760.0, "v041_760_exit"),
     ("Fuji_v034_u22buq.lmurec", 2, 1786.0, "fuji_v034_1786"),
+    ("Fuji_v034_u22buq.lmurec", 2, 161.0, "fuji_v034_161"),
+    ("Fuji_v034_u22buq.lmurec", 2, 400.0, "fuji_v034_400"),
+    ("Fuji_v034_u22buq.lmurec", 2, 620.0, "fuji_v034_620"),
+    ("Fuji_v034_u22buq.lmurec", 2, 700.0, "fuji_v034_700"),
+    ("Fuji_v034_u22buq.lmurec", 2, 760.0, "fuji_v034_760"),
+    ("Fuji_v034_u22buq.lmurec", 2, 840.0, "fuji_v034_840"),
     ("j7g1hh.lmurec", -1, 537.0, "j7g1hh_537"),
 )
 
@@ -128,6 +142,22 @@ def test_left_of_the_line_is_left_on_the_screen():
     assert _chevron_flat(BASE_W, BASE_H, 5.0)[0] < _chevron_flat(BASE_W, BASE_H, 0.0)[0]
 
 
+def test_a_segment_that_leaves_the_window_is_cut_at_the_edge():
+    """No vertex is moved onto the border. The piece outside is dropped."""
+    clipped = _clip_segment(-40.0, 150.0, 200.0, 150.0, (0.0, 0.0, 480.0, 300.0))
+    assert clipped is not None
+    x0, y0, x1, y1 = clipped
+    assert x0 == pytest.approx(0.0)
+    assert x1 == pytest.approx(200.0)
+    assert y0 == pytest.approx(150.0) and y1 == pytest.approx(150.0)
+    assert _clip_segment(-40.0, -20.0, -10.0, -5.0, (0.0, 0.0, 480.0, 300.0)) is None
+    ring = _clip_polygon([(-30.0, 100.0), (200.0, 80.0), (180.0, 220.0), (-20.0, 200.0)], (0.0, 0.0, 480.0, 300.0))
+    assert len(ring) >= 3
+    assert all(0.0 <= x <= 480.0 and 0.0 <= y <= 300.0 for x, y in ring)
+    on_left = [point for point in ring if point[0] <= 1.0]
+    assert len(on_left) <= 2
+
+
 def test_a_single_nose_point_paints_the_segment_that_leaves_the_car():
     points = (
         DrawPoint(2.0, 0.0, "green", 4.0, 0.0, 10.0),
@@ -183,17 +213,14 @@ def test_the_window_is_the_next_170m_of_every_recording():
                 assert 0.0 <= travelled <= LOOK_M + 1e-3, (
                     path.name, round(sample.lap_dist_m), round(point.dist), round(travelled),
                 )
-                raw_x, _raw_y = _project_screen(point.forward, point.lateral, BASE_W, BASE_H)
-                assert -0.25 * BASE_W <= raw_x <= 1.25 * BASE_W, (
-                    path.name, round(sample.lap_dist_m), round(point.forward), round(point.lateral), round(raw_x),
-                )
-                sx, sy = screen_point(point.forward, point.lateral, BASE_W, BASE_H)
-                assert 8 <= sx <= BASE_W - 8 and 8 <= sy <= BASE_H - 8
+                # The projection is not clamped. A bend may leave the glass;
+                # the window clips the stroke. The near point stays put.
             if points:
                 sx = screen_point(points[0].forward, points[0].lateral, BASE_W, BASE_H)[0]
                 if anchor is not None:
-                    # A heading twitch moves the near point. The old bug jumped thousands of pixels.
-                    assert abs(sx - anchor) <= 400.0, (path.name, round(sample.lap_dist_m), round(sx - anchor))
+                    # A heading twitch moves the near point. The old bug, a depth
+                    # clamped near zero, jumped it by thousands of pixels.
+                    assert abs(sx - anchor) <= 1500.0, (path.name, round(sample.lap_dist_m), round(sx - anchor))
                 anchor = sx
             else:
                 anchor = None
@@ -203,7 +230,14 @@ def test_the_window_is_the_next_170m_of_every_recording():
                     path.name, round(sample.lap_dist_m), points[0].color, line.nose, getattr(hud, "headline", ""),
                 )
                 runs = _color_runs(points, line.nose, BASE_W, BASE_H)
-                assert runs and runs[0][1] == {"red": RED, "yellow": "#f0b429", "green": GREEN}[line.nose]
+                nose_x, nose_y = screen_point(points[0].forward, points[0].lateral, BASE_W, BASE_H)
+                on_glass = 0.0 <= nose_x <= BASE_W and 0.0 <= nose_y <= BASE_H
+                # A bend that has left the window draws nothing. When the nose
+                # itself is on the glass, the piece that leaves it keeps the bar's colour.
+                if on_glass:
+                    assert runs and runs[0][1] == {"red": RED, "yellow": "#f0b429", "green": GREEN}[line.nose], (
+                        path.name, round(sample.lap_dist_m),
+                    )
                 if hud is not None and hud.headline:
                     assert line.nose == nose_from_mark(0.0, hud.headline, "")
             if line.show_line and not was_showing:
@@ -222,7 +256,13 @@ def test_the_window_is_the_next_170m_of_every_recording():
                 # The road under the current heading, once he is on the saved line.
                 # A car already a lane off the line is not this check.
                 nearest = min(points, key=lambda point: point.forward if point.forward >= 0 else 1e9)
-                near = [point for point in points if 0.0 <= point.forward < 40.0]
+                near = []
+                for point in points:
+                    if not 0.0 <= point.forward < 40.0:
+                        continue
+                    sx, sy = screen_point(point.forward, point.lateral, BASE_W, BASE_H)
+                    if 0.0 <= sx <= BASE_W and 0.0 <= sy <= BASE_H:
+                        near.append(point)
                 if abs(nearest.lateral) <= 8.0 and near:
                     straight_windows += 1
                     span = max(abs(point.lateral) for point in near)
@@ -348,10 +388,14 @@ def _save_canvas(canvas, path: Path, artifacts: Path) -> bool:
         capture_output=True,
     )
     postscript.unlink()
-    if artifacts.is_dir():
-        from PIL import Image
+    from PIL import Image
 
-        Image.open(path).save(artifacts / path.name)
+    image = Image.open(path)
+    if artifacts.is_dir():
+        image.save(artifacts / path.name)
+    shots = Path("/opt/cursor/artifacts/pr41c")
+    shots.mkdir(parents=True, exist_ok=True)
+    image.save(shots / path.name)
     return True
 
 

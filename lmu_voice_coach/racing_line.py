@@ -45,6 +45,14 @@ YELLOW_OFF = 0.07
 # earlier on a fast straight, so it colours the sections once the line is
 # up; it does not by itself light the straight.
 LINE_LEAD_S = 3.0
+# The line must not drop at the apex. A saved exit closer than this is pushed
+# forward. An unmatched corner is not given this as its exit: the exit is
+# where the bend actually finishes.
+EXIT_MARGIN_M = 40.0
+# How far past an unmatched apex the line may stay up while the bend is
+# still turning. Past this the corner is over even if the heading never
+# settled.
+_EXIT_CAP_M = 240.0
 
 
 @dataclass
@@ -631,6 +639,144 @@ def _turn_for_apex(book: LineBook, apex_m: float) -> TurnPass | None:
     return best
 
 
+def _ang_delta(a: float, b: float) -> float:
+    return (a - b + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _bend_at(rows: list[tuple[float, float, float]], index: int) -> float:
+    """Heading change per metre at one sample of (along, x, z)."""
+    a, b, c = rows[index - 1], rows[index], rows[index + 1]
+    h0 = math.atan2(b[1] - a[1], b[2] - a[2])
+    h1 = math.atan2(c[1] - b[1], c[2] - b[2])
+    step = max(c[0] - a[0], 1.0)
+    return abs(_ang_delta(h1, h0)) / step
+
+
+def _calm_along(rows: list[tuple[float, float, float]], not_before: float) -> float | None:
+    """Metres past the apex where the heading has settled.
+
+    ``not_before`` is the speed minimum after the apex, or the margin.
+    The exit is that calm point. It is never the apex, and a bend that is
+    still turning does not count.
+    """
+    calm = 0.0
+    for index in range(1, len(rows) - 1):
+        along = rows[index][0]
+        if _bend_at(rows, index) >= 0.004:
+            calm = 0.0
+            continue
+        if along < not_before:
+            continue
+        calm += along - rows[index - 1][0]
+        if calm >= 18.0:
+            return along
+    return None
+
+
+def _stitched_rows(book: LineBook, apex_m: float, length: float) -> list[tuple[float, float, float]]:
+    """Saved path after the apex, stopping at the first gap.
+
+    A neighbouring turn on the other side of a missing corner is not this
+    bend. The rows are (metres past the apex, x, z).
+    """
+    raw: list[tuple[float, float, float]] = []
+    for point in stitched_points(book):
+        along = _along_lap(point.dist, apex_m, length)
+        if 0.0 <= along <= 320.0:
+            raw.append((along, point.x, point.z))
+    raw.sort(key=lambda row: row[0])
+    rows: list[tuple[float, float, float]] = []
+    for row in raw:
+        if rows and row[0] - rows[-1][0] < 6.0:
+            continue
+        if rows and row[0] - rows[-1][0] > 30.0:
+            break
+        rows.append(row)
+    return rows
+
+
+def _driven_rows(book: LineBook, apex_m: float, length: float) -> tuple[list[tuple[float, float, float]], float]:
+    """This lap, after the apex, and how far along the speed is slowest.
+
+    The buffer is the lap being driven. It is the geometry a saved turn
+    does not have yet. The speed minimum is where the stop bottoms out;
+    the exit has to be after that, where the speed is coming back.
+    """
+    rows: list[tuple[float, float, float]] = []
+    last = -1.0
+    slow_at = 0.0
+    slow = None
+    for sample in book.buf:
+        along = _along_lap(sample.lap_dist_m, apex_m, length)
+        if length > 100.0 and along > length * 0.5:
+            continue
+        if along > 320.0:
+            break
+        if along < 0.0:
+            continue
+        if slow is None or sample.speed_mps < slow:
+            slow = sample.speed_mps
+            slow_at = along
+        if along - last < 6.0:
+            continue
+        rows.append((along, sample.x, sample.z))
+        last = along
+    return rows, slow_at
+
+
+_EXIT_CACHE: dict[tuple, float | None] = {}
+
+
+def _unmatched_exit(book: LineBook, apex_m: float, length: float) -> float | None:
+    """Lap distance of the exit, or None while the car is still in the bend."""
+    token = (id(book), round(apex_m), len(book.buf) // 12, len(book.turns))
+    if token in _EXIT_CACHE:
+        return _EXIT_CACHE[token]
+    found = _calm_along(_stitched_rows(book, apex_m, length), EXIT_MARGIN_M)
+    if found is None:
+        rows, slow_at = _driven_rows(book, apex_m, length)
+        found = _calm_along(rows, max(EXIT_MARGIN_M, slow_at))
+    lap_dist = None
+    if found is not None:
+        lap_dist = (apex_m + found) % length if length > 100.0 else apex_m + found
+    if len(_EXIT_CACHE) > 48:
+        _EXIT_CACHE.clear()
+    _EXIT_CACHE[token] = lap_dist
+    return lap_dist
+
+
+def _at_least_margin(end_m: float, apex_m: float, length: float) -> float:
+    """Push a stored exit that sits on the apex itself out past the margin."""
+    if length > 100.0:
+        if _along_lap(end_m, apex_m, length) < EXIT_MARGIN_M:
+            return (apex_m + EXIT_MARGIN_M) % length
+        return end_m
+    if end_m < apex_m + EXIT_MARGIN_M:
+        return apex_m + EXIT_MARGIN_M
+    return end_m
+
+
+def _exit_of(book: LineBook, apex_m: float, length: float, dist_m: float) -> float:
+    """Lap distance where this stop's line may hide. Never the apex itself.
+
+    A saved turn uses its own end. With no turn within range, the exit is
+    where the stitched path or this lap straightens after the speed has
+    bottomed out. Until that shows up, the exit stays ahead of the car.
+    """
+    turn = _turn_for_apex(book, apex_m)
+    if turn is not None:
+        return _at_least_margin(turn.end_m, apex_m, length)
+    found = _unmatched_exit(book, apex_m, length)
+    if found is not None:
+        return found
+    passed = _along_lap(dist_m, apex_m, length) if length > 100.0 else dist_m - apex_m
+    if length > 100.0 and _EXIT_CAP_M <= passed < length * 0.5:
+        return (apex_m + _EXIT_CAP_M) % length
+    if length > 100.0:
+        return (dist_m + 40.0) % length
+    return dist_m + 40.0
+
+
 def _exit_is_behind(dist_m: float, end_m: float, length: float) -> bool:
     """True once the car has passed the turn's end and not wrapped the lap."""
     if length <= 100.0:
@@ -646,8 +792,9 @@ def line_show_state(bind: Bind, speed: float, book: LineBook | None, dist_m: flo
 
     It turns on 3.0 s before the brake point of the binding stop (the same
     apex, a_max and distance the bar uses). A holdable sweeper has no stop,
-    so it stays off. Once on, it stays until the car passes that turn's
-    exit, the next entry. It does not flip off when the ratio dips, and it
+    so it stays off.     Once on, it stays until the car passes that turn's
+    exit, the next entry. A stop with no saved turn stays up past the
+    apex until the bend straightens. It does not flip off when the ratio dips, and it
     does not turn straight back on for the apex it just finished, so the
     threshold cannot chatter.
     """
@@ -655,8 +802,7 @@ def line_show_state(bind: Bind, speed: float, book: LineBook | None, dist_m: flo
     held = hold_apex
     closed = closed_apex
     if held >= 0.0 and book is not None and book.turns and length > 100.0:
-        turn = _turn_for_apex(book, held)
-        end = turn.end_m if turn is not None else held
+        end = _exit_of(book, held, length, dist_m)
         if _exit_is_behind(dist_m, end, length):
             closed = held
             held = -1.0
@@ -791,12 +937,9 @@ def build_line_view(sample, previous, book, curve, aggression: float, lat_limit_
             points = [start] + shifted
     kept = []
     for point in points:
-        # Behind the bumper, or a projection that would jump off the glass.
-        if point.forward <= 1.5 and abs(point.lateral) > 0.5:
-            continue
-        if point.forward < 0.0:
-            continue
-        if not _kept_on_glass(point.forward, point.lateral):
+        # Near-plane cut. A point behind the bumper is not drawn; a point
+        # beside the window is left for the clipper, not thrown away.
+        if point.forward < 1.2:
             continue
         if point.forward < 6.0:
             point = DrawPoint(point.forward, point.lateral, nose, point.half_width, point.centre, point.dist)
@@ -838,15 +981,9 @@ def _project_screen(forward: float, lateral: float, width: int, height: int, hor
 
 
 def screen_point(forward: float, lateral: float, width: int, height: int, horizon_m: float = LOOK_M) -> tuple[float, float]:
-    """Perspective, clipped to the canvas. The car's left is the screen's left."""
-    sx, sy = _project_screen(forward, lateral, width, height, horizon_m)
-    margin = 8.0
-    sx = min(width - margin, max(margin, sx))
-    sy = min(height - margin, max(margin, sy))
-    return sx, sy
+    """Unclamped perspective. The car's left is the screen's left.
 
-
-def _kept_on_glass(forward: float, lateral: float, width: int = 480, height: int = 300, horizon_m: float = LOOK_M) -> bool:
-    """False when the raw point would teleport off the glass."""
-    sx, _sy = _project_screen(forward, lateral, width, height, horizon_m)
-    return -0.2 * width <= sx <= 1.2 * width
+    Vertices are not pinned to the border here. The window clips the lane
+    polygon and the coloured segments to the rectangle.
+    """
+    return _project_screen(forward, lateral, width, height, horizon_m)

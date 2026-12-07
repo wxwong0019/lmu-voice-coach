@@ -14,6 +14,10 @@ from .racing_line import screen_point
 
 BASE_W = 480
 BASE_H = 300
+# A ribbon around the saved line. The telemetry's nearest edge, mirrored,
+# is about 7 m a side. At the bumper that is the whole glass, so the lane
+# is drawn as a road the arrow can sit in, not as that mirrored edge.
+ROAD_HALF_M = 4.0
 LANE = "#2a3038"
 EDGE = "#4a5360"
 RED = "#e07a5f"
@@ -168,12 +172,15 @@ class LineWindow:
             self._bg = canvas.create_rectangle(*box, fill="#14181f", outline="", tags="bg")
         else:
             canvas.coords(self._bg, *box)
-        self._update_lane(points, width, height)
+        # One lateral scale for the lane, the stroke, and the arrow. It is 1
+        # until the arrow would leave the glass.
+        scale = _fit_scale(car_lateral, width, height)
+        self._update_lane(points, width, height, scale)
         # A short ramp. One tick does not go from hidden to solid.
         self._fade = min(1.0, self._fade + 0.34) if show_line else max(0.0, self._fade - 0.34)
-        self._update_strokes(points, nose, width, height, self._fade)
+        self._update_strokes(points, nose, width, height, self._fade, scale)
         del off
-        self._update_chevron(width, height, car_lateral)
+        self._update_chevron(width, height, car_lateral, scale)
         if self._adjust:
             if self._adjust_box is None:
                 self._adjust_box = canvas.create_rectangle(*box, outline="#f0b429", width=2, tags="adjust")
@@ -192,9 +199,9 @@ class LineWindow:
         if self._adjust_box is not None:
             canvas.tag_raise(self._adjust_box)
 
-    def _update_lane(self, points, width: int, height: int) -> None:
+    def _update_lane(self, points, width: int, height: int, scale: float) -> None:
         assert self.canvas is not None
-        flat = _lane_flat(points, width, height)
+        flat = _lane_flat(points, width, height, scale)
         if len(flat) < 6:
             if self._lane is not None:
                 self.canvas.itemconfigure(self._lane, state="hidden")
@@ -205,9 +212,9 @@ class LineWindow:
             self.canvas.coords(self._lane, *flat)
             self.canvas.itemconfigure(self._lane, state="normal")
 
-    def _update_strokes(self, points, nose: str, width: int, height: int, fade: float) -> None:
+    def _update_strokes(self, points, nose: str, width: int, height: int, fade: float, scale: float) -> None:
         assert self.canvas is not None
-        runs = _color_runs(points, nose, width, height) if fade > 0.02 else []
+        runs = _color_runs(points, nose, width, height, scale) if fade > 0.02 else []
         stipple = "" if fade >= 0.85 else "gray50" if fade >= 0.45 else "gray25"
         for index, (run, color) in enumerate(runs):
             flat = [coord for pair in run for coord in pair]
@@ -220,9 +227,9 @@ class LineWindow:
         for item in self._strokes[len(runs):]:
             self.canvas.itemconfigure(item, state="hidden")
 
-    def _update_chevron(self, width: int, height: int, lateral: float) -> None:
+    def _update_chevron(self, width: int, height: int, lateral: float, scale: float) -> None:
         assert self.canvas is not None
-        flat = _chevron_flat(width, height, lateral)
+        flat = _chevron_flat(width, height, lateral, scale)
         if self._chevron is None:
             self._chevron = self.canvas.create_polygon(*flat, fill=CHEVRON, outline="", tags="chevron")
         else:
@@ -290,58 +297,218 @@ class LineWindow:
         self._draw(force=True)
 
 
-def _lane_flat(points, width: int, height: int) -> list[float]:
-    """The lane polygon, in the same path order as the saved line."""
-    if len(points) < 2:
-        return []
-    horizon = _horizon(points)
-    left = []
-    right = []
-    for point in points:
-        half = point.half_width if point.half_width > 0.5 else 7.0
-        centre = point.centre
-        lx, ly = screen_point(point.forward, point.lateral + centre + half, width, height, horizon)
-        rx, ry = screen_point(point.forward, point.lateral + centre - half, width, height, horizon)
-        left.append((lx, ly))
-        right.append((rx, ry))
-    return [coord for pair in left + right[::-1] for coord in pair]
-
-
-def _color_runs(points, nose: str, width: int, height: int) -> list[tuple[list[tuple[float, float]], str]]:
-    """One stroke per same-colour run. Each segment uses its start point's colour.
-
-    A nose that is only the first point still paints the segment that leaves
-    the car. Dropping that point used to hand the stroke to the next colour.
-    """
-    if not points:
-        return []
-    horizon = _horizon(points)
-    spots = []
-    for point in points:
-        sx, sy = screen_point(point.forward, point.lateral, width, height, horizon)
-        spots.append((sx, sy, _COLOR.get(point.color, _COLOR.get(nose, GREEN))))
-    if len(spots) == 1:
-        sx, sy, color = spots[0]
-        return [([(sx, sy), (sx, sy - 4.0)], color)]
-    runs: list[tuple[list[tuple[float, float]], str]] = []
-    for index in range(len(spots) - 1):
-        sx, sy, color = spots[index]
-        nx, ny, _next = spots[index + 1]
-        if runs and runs[-1][1] == color:
-            runs[-1][0].append((nx, ny))
-        else:
-            runs.append(([(sx, sy), (nx, ny)], color))
-    return runs
-
-
 def _horizon(points) -> float:
     far = max((point.forward for point in points), default=170.0)
     return max(100.0, min(170.0, far))
 
 
-def _chevron_flat(width: int, height: int, lateral: float = 0.0) -> list[float]:
-    """The car. ``lateral`` is metres left of the saved line."""
-    cx, cy = screen_point(2.0, lateral, width, height)
+def _fit_scale(lateral: float, width: int, height: int) -> float:
+    """Shrink the view so the arrow stays whole. Do not pan, and do not pin it.
+
+    Screen x is how far the car sits from the line, and the line is the
+    origin. Panning would slide that origin to keep the arrow in the middle,
+    so a straight stop would yaw as the car drifted and the offset would
+    stop meaning anything. Scaling leaves the origin where it is: the line
+    stays centred, the arrow moves toward the edge in proportion to the
+    offset, and the metres-to-pixels factor shrinks only when the arrow
+    would otherwise leave the glass. The lane and the stroke use the same
+    factor, so the arrow's place in the lane does not change.
+    """
+    origin = screen_point(2.0, 0.0, width, height)[0]
+    one = screen_point(2.0, 1.0, width, height)[0]
+    px = abs(origin - one)
+    half = 11.0 * 0.7
+    room = width * 0.5 - 10.0 - half
+    need = abs(float(lateral)) * px
+    if px < 1e-6 or room <= 1.0 or need <= room:
+        return 1.0
+    return room / need
+
+
+def _placed(forward: float, lateral: float, width: int, height: int, horizon: float, scale: float) -> tuple[float, float]:
+    """Unclamped perspective, then the frame's lateral scale. No border pin."""
+    sx, sy = screen_point(forward, lateral, width, height, horizon)
+    return width * 0.5 + (sx - width * 0.5) * scale, sy
+
+
+def _clip_segment(x0: float, y0: float, x1: float, y1: float, rect: tuple[float, float, float, float]):
+    """Liang–Barsky. The visible piece of one segment, or None when it misses.
+
+    A bend that leaves the glass ends at the intersection. It is not pinned
+    to the border and then drawn along it.
+    """
+    xmin, ymin, xmax, ymax = rect
+    dx = x1 - x0
+    dy = y1 - y0
+    p = (-dx, dx, -dy, dy)
+    q = (x0 - xmin, xmax - x0, y0 - ymin, ymax - y0)
+    u0, u1 = 0.0, 1.0
+    for pi, qi in zip(p, q):
+        if abs(pi) < 1e-12:
+            if qi < 0.0:
+                return None
+            continue
+        t = qi / pi
+        if pi < 0.0:
+            if t > u1:
+                return None
+            if t > u0:
+                u0 = t
+        else:
+            if t < u0:
+                return None
+            if t < u1:
+                u1 = t
+    return (x0 + u0 * dx, y0 + u0 * dy, x0 + u1 * dx, y0 + u1 * dy)
+
+
+def _clip_polygon(poly: list[tuple[float, float]], rect: tuple[float, float, float, float]) -> list[tuple[float, float]]:
+    """Sutherland–Hodgman against the window rectangle."""
+    xmin, ymin, xmax, ymax = rect
+    edges = (
+        ("left", xmin),
+        ("right", xmax),
+        ("top", ymin),
+        ("bottom", ymax),
+    )
+    output = list(poly)
+    for side, limit in edges:
+        if not output:
+            return []
+        incoming = output
+        output = []
+        previous = incoming[-1]
+        for point in incoming:
+            if _inside(point, side, limit):
+                if not _inside(previous, side, limit):
+                    output.append(_cross(previous, point, side, limit))
+                output.append(point)
+            elif _inside(previous, side, limit):
+                output.append(_cross(previous, point, side, limit))
+            previous = point
+    return _dedupe(output)
+
+
+def _inside(point: tuple[float, float], side: str, limit: float) -> bool:
+    x, y = point
+    if side == "left":
+        return x >= limit
+    if side == "right":
+        return x <= limit
+    if side == "top":
+        return y >= limit
+    return y <= limit
+
+
+def _cross(a: tuple[float, float], b: tuple[float, float], side: str, limit: float) -> tuple[float, float]:
+    ax, ay = a
+    bx, by = b
+    if side in ("left", "right"):
+        span = bx - ax
+        t = 0.0 if abs(span) < 1e-12 else (limit - ax) / span
+        return limit, ay + t * (by - ay)
+    span = by - ay
+    t = 0.0 if abs(span) < 1e-12 else (limit - ay) / span
+    return ax + t * (bx - ax), limit
+
+
+def _dedupe(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    kept: list[tuple[float, float]] = []
+    for point in points:
+        if kept and abs(kept[-1][0] - point[0]) < 0.4 and abs(kept[-1][1] - point[1]) < 0.4:
+            continue
+        kept.append(point)
+    if len(kept) > 2 and abs(kept[0][0] - kept[-1][0]) < 0.4 and abs(kept[0][1] - kept[-1][1]) < 0.4:
+        kept.pop()
+    return kept
+
+
+def _window_rect(width: int, height: int) -> tuple[float, float, float, float]:
+    return (0.0, 0.0, float(width), float(height))
+
+
+def _lane_flat(points, width: int, height: int, scale: float = 1.0) -> list[float]:
+    """The lane, centred on the saved line and clipped to the window.
+
+    The edges are a road's half-width either side of the line. They are not
+    the nearest track edge mirrored out to 7 m, and a vertex past the glass
+    is cut at the boundary instead of being moved onto it.
+    """
+    if len(points) < 2:
+        return []
+    # A step that jumps sideways in a metre or two is the car pointing away
+    # from the saved line, not the next bit of road. Connecting it draws a
+    # bar across the glass. The ribbon stops at that fold. The stroke is
+    # clipped on its own and can still leave the window.
+    kept = [points[0]]
+    for point in points[1:]:
+        if abs(point.lateral - kept[-1].lateral) > 8.0 and abs(point.forward - kept[-1].forward) < 12.0:
+            break
+        kept.append(point)
+    if len(kept) < 2:
+        return []
+    horizon = _horizon(kept)
+    left = []
+    right = []
+    for point in kept:
+        left.append(_placed(point.forward, point.lateral + ROAD_HALF_M, width, height, horizon, scale))
+        right.append(_placed(point.forward, point.lateral - ROAD_HALF_M, width, height, horizon, scale))
+    ring = _clip_polygon(left + right[::-1], _window_rect(width, height))
+    if len(ring) < 3:
+        return []
+    return [coord for pair in ring for coord in pair]
+
+
+def _color_runs(points, nose: str, width: int, height: int, scale: float = 1.0) -> list[tuple[list[tuple[float, float]], str]]:
+    """One stroke per same-colour run, clipped one segment at a time.
+
+    Each segment keeps its start point's colour. A piece that misses the
+    window is dropped, so the next piece does not draw back across the gap.
+    A nose that is only the first point still paints the segment that leaves
+    the car.
+    """
+    if not points:
+        return []
+    horizon = _horizon(points)
+    rect = _window_rect(width, height)
+    spots = []
+    for point in points:
+        sx, sy = _placed(point.forward, point.lateral, width, height, horizon, scale)
+        spots.append((sx, sy, _COLOR.get(point.color, _COLOR.get(nose, GREEN))))
+    if len(spots) == 1:
+        sx, sy, color = spots[0]
+        if _clip_segment(sx, sy, sx, sy, rect) is None:
+            return []
+        return [([(sx, sy), (sx, sy - 4.0)], color)]
+    runs: list[tuple[list[tuple[float, float]], str]] = []
+    for index in range(len(spots) - 1):
+        sx, sy, color = spots[index]
+        nx, ny, _next = spots[index + 1]
+        clipped = _clip_segment(sx, sy, nx, ny, rect)
+        if clipped is None:
+            continue
+        x0, y0, x1, y1 = clipped
+        if (
+            runs
+            and runs[-1][1] == color
+            and abs(runs[-1][0][-1][0] - x0) < 1.0
+            and abs(runs[-1][0][-1][1] - y0) < 1.0
+        ):
+            runs[-1][0].append((x1, y1))
+        else:
+            runs.append(([(x0, y0), (x1, y1)], color))
+    return runs
+
+
+def _chevron_flat(width: int, height: int, lateral: float = 0.0, scale: float | None = None) -> list[float]:
+    """The car. ``lateral`` is metres left of the saved line.
+
+    ``scale`` is the frame's fit. Left alone, a large offset is scaled so
+    the whole arrow stays inside the window.
+    """
+    if scale is None:
+        scale = _fit_scale(lateral, width, height)
+    cx, cy = _placed(2.0, lateral, width, height, 170.0, scale)
     span = 11
     return [
         cx, cy - span,
